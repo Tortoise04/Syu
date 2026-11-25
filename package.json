@@ -12,8 +12,6 @@
     "console": "node src/console/server.ts",
     "dev": "node --watch src/index.ts",
     "check": "tsc --noEmit",
-    "mock": "node scripts/mock-onebot.mjs",
-    "smoke": "node scripts/mock-onebot.mjs --smoke",
     "test:action": "node scripts/test-action.mjs",
     "test:learn": "node scripts/test-learn.mjs"
   },

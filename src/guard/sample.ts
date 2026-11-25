@@ -3,7 +3,7 @@
  *
  * 只用确定性哈希，不碰 Math.random：同一条消息在任何机器、任何时刻算出的
  * roll 完全一样，事后能用 (groupId, messageId) 复算「为什么这条没送云」。
- * 规则必须保持纯函数，才能被 scripts/test-sample.mjs 直接单测。
+ * 规则必须保持纯函数，才能被单测直接调用。
  */
 
 import { createHash } from 'node:crypto';

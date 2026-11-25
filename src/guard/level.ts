@@ -10,3 +10,11 @@ export function instantKill(decision: Pick<Decision, 'rule' | 'severity' | 'esca
   if (decision.rule === 'REDLINE' || decision.rule === 'R11') return true;
   return decision.rule === 'R3' && decision.severity === 3 && !decision.escalatedToThree;
 }
+
+/**
+ * 2026-11-25 用户拍板「不是真的违规不通知」：报警词只记录，不再单独私聊；
+ * 私聊通知一律与秒杀级同口径（与 2026-11-18 的判定一致）。
+ */
+export function noticeGate(decision: Pick<Decision, 'rule' | 'severity' | 'escalatedToThree'>): boolean {
+  return instantKill(decision);
+}

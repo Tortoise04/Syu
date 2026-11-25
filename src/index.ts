@@ -7,7 +7,7 @@ import { StateStore } from './state.ts';
 import { RingBuffer } from './guard/rules.ts';
 import { Screener } from './guard/screen.ts';
 import { Judge } from './guard/judge.ts';
-import { instantKill } from './guard/level.ts';
+import { noticeGate } from './guard/level.ts';
 import { handleMessage, handleReport, notifyPasses, thresholdFor } from './guard/pipeline.ts';
 import { appendViolation } from './guard/record.ts';
 import { executeAction, notifyOwners, replyToOperator, RULE_TITLES } from './guard/action.ts';
@@ -378,13 +378,15 @@ async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> 
   // 报警词（炸群/喊停）：判定完私聊通知主人 + 群主（2026-11-01 用户拍板）。
   // 2026-11-18 用户拍板：只有秒杀级（REDLINE / R11 / R3 真 3 档）才通知；
   // bhhs（R9）、辱骂（R4）、涉黄（R7）以及次数升到 3 档的一律不私聊，记录照写。
+  // 2026-11-25 用户拍板：报警词命中不再单独私聊，终审不是秒杀级就只记录——不是真的违规不通知。
   // 只私聊、不进群；dryRun 时只打日志。
   const alarmHit = decision.hits.some((hit) => hit.kind === 'alarm');
-  const noticeWhy = alarmHit
-    ? '炸群报警词'
-    : instantKill(decision)
-      ? `判定到秒杀级（3 级·${RULE_TITLES[rec.rule]}）`
-      : undefined;
+  const noticeWhy = noticeGate(decision) ? `判定到秒杀级（3 级·${RULE_TITLES[rec.rule]}）` : undefined;
+  if (alarmHit && noticeWhy === undefined) {
+    log.info(
+      `[action] 群${groupId} 消息${rec.messageId} 报警词命中但终审非秒杀级（${rec.rule} ${rec.severity} 档），只记录不通知`,
+    );
+  }
   // 置信度门槛（2026-11-13 用户拍板）：通知与出手同一口径，低于档位门槛只记录、不私聊。
   // 原来 2 档以上的通知不看置信度，出现「群里不出手、私聊却照发」的错位。
   if (noticeWhy !== undefined && !notifyPasses(rec, deps.thresholds)) {
@@ -522,7 +524,7 @@ function handle(ev: OneBotEvent): void {
 
   const nickname = msg.sender?.card || msg.sender?.nickname || String(senderId);
   const groupId = Number(msg.group_id);
-  // 这行是 npm run smoke 的断言对象：格式与位置都不动；判定在其后异步跑，不拖慢收消息
+  // 这行的格式与位置都不动；判定在其后异步跑，不拖慢收消息
   log.recv(groupId, senderId, nickname, text);
 
   // `#test` 必须在管线之前拦下（方案 §6）：不 push 环、不落 collect、不写 violations、群里不回话

@@ -145,13 +145,6 @@ npm start                               # 起守卫机器人
 npm run console                         # 另一个终端：控制台 http://127.0.0.1:8789
 ```
 
-不带 NapCat 也能跑通判定链路：
-
-```bash
-npm run smoke                           # 假 OneBot 端自测，跑完自退
-npm run mock                            # 假 OneBot 端常驻，手工发事件
-```
-
 ## 脚本与测试
 
 | 命令 | 内容 |
@@ -163,10 +156,6 @@ npm run mock                            # 假 OneBot 端常驻，手工发事件
 | `node scripts/test-action.mjs` | 处置文案、档位、升级规则、秒杀级 |
 | `node scripts/test-screen-gate.mjs` | 粗筛证据闸门（空证据降 clean） |
 | `node scripts/test-learn.mjs` | 学词挡板与并入 `gated` |
-| `node scripts/test-models.mjs` | 端点连通性（需 Ollama / 云端可用） |
-| `node scripts/compare-screen.mjs` | 粗筛口径对比 |
-| `node scripts/backfill-screen.mjs` | 历史回填粗筛结果 |
-| `node scripts/recall-check.mjs` | 召回率抽查（默认读本地样本稿） |
 
 本机实测（2026-11-25，Node v24.19.0）：
 
