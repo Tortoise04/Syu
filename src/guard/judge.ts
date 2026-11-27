@@ -1,4 +1,5 @@
 import type { JudgeInput, JudgeResult, RuleId, Severity } from './types.ts';
+import { loadCaseIndex, searchCases, formatCasesBlock, type CaseIndex } from './cases.ts';
 
 /**
  * 云端终审客户端：打 OpenAI 兼容的 /chat/completions（deepseek-flash）。
@@ -39,7 +40,24 @@ export type JudgeOptions = {
   model: string;
   maxTokens: number;
   timeoutMs: number;
+  /** 相似判例索引目录（<dataDir>/case-index）。不给 = 不做检索，行为与改造前完全一致 */
+  caseIndexDir?: string;
 };
+
+/**
+ * 判例索引进程内只读一次：两个 JSON 加起来约 1 MB，每条消息重读会把磁盘和 GC 都拖住。
+ * 缓存必须带上目录 —— 热重载换 dataDir 后若沿用旧缓存，会拿上一个目录的索引去检索。
+ * index 为 null = 加载失败（文件缺失/损坏），同目录下不再重试。
+ */
+let caseIndexCache: { dir: string; index: CaseIndex | null } | null = null;
+
+function getCaseIndex(dir: string | undefined): CaseIndex | null {
+  if (dir === undefined) return null;
+  if (caseIndexCache === null || caseIndexCache.dir !== dir) {
+    caseIndexCache = { dir, index: loadCaseIndex(dir) };
+  }
+  return caseIndexCache.index;
+}
 
 export type ParsedJudgeOutput = {
   severity: Severity;
@@ -213,7 +231,7 @@ function buildSystemPrompt(rulesText: string): string {
   ].join('\n');
 }
 
-function buildUserText(input: JudgeInput): string {
+function buildUserText(input: JudgeInput, caseIndex: CaseIndex | null): string {
   const parts: string[] = [];
 
   const hits = input.keywordHits;
@@ -250,9 +268,29 @@ function buildUserText(input: JudgeInput): string {
     parts.push(`${input.target.nickname}(${input.target.userId}) ${input.target.time}: ${truncate(input.target.text, 1000)}`);
   }
 
+  const casesBlock = buildCasesBlock(input, caseIndex);
+  if (casesBlock.length > 0) {
+    parts.push('');
+    parts.push(casesBlock);
+  }
+
   parts.push('');
   parts.push('请按群规判定，只输出那一个 JSON 对象。');
   return parts.join('\n');
+}
+
+/**
+ * 相似判例段。检索用被举报那条的原文（判例库是单条消息粒度，掺上下文会把检索带偏）。
+ * 整段是纯增强：索引没加载、分词为空、检索抛错，一律返回空串，让 prompt 与改造前一致。
+ */
+function buildCasesBlock(input: JudgeInput, index: CaseIndex | null): string {
+  if (index === null) return '';
+  try {
+    const hits = searchCases(index, input.target.text, { topK: 3 });
+    return formatCasesBlock(hits);
+  } catch {
+    return '';
+  }
 }
 
 function pickImages(input: JudgeInput): string[] {
@@ -276,6 +314,7 @@ export class Judge {
   #apiKey: string | undefined;
   #model: string;
   #maxTokens: number;
+  #caseIndexDir: string | undefined;
   #timeoutMs: number;
 
   constructor(opts: JudgeOptions) {
@@ -287,6 +326,7 @@ export class Judge {
     this.#model = opts.model;
     this.#maxTokens = opts.maxTokens;
     this.#timeoutMs = opts.timeoutMs;
+    this.#caseIndexDir = opts.caseIndexDir;
   }
 
   /** 任何异常都返回 degraded:true 的 0 级结果 */
@@ -297,7 +337,7 @@ export class Judge {
     }
 
     try {
-      const userContent: string | ContentPart[] = buildUserContent(input);
+      const userContent: string | ContentPart[] = buildUserContent(input, getCaseIndex(this.#caseIndexDir));
       const res = await fetch(this.#baseUrl, {
         method: 'POST',
         headers: {
@@ -361,8 +401,8 @@ export class Judge {
 }
 
 /** 纯文本走 string；有图才拼数组（空数组会被 OpenAI 兼容端点判 400） */
-function buildUserContent(input: JudgeInput): string | ContentPart[] {
-  const text = buildUserText(input);
+function buildUserContent(input: JudgeInput, caseIndex: CaseIndex | null): string | ContentPart[] {
+  const text = buildUserText(input, caseIndex);
   const images = pickImages(input);
   if (images.length === 0) return text;
   const parts: ContentPart[] = [{ type: 'text', text }];

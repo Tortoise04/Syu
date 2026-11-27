@@ -69,6 +69,7 @@ let judge = new Judge({
   model: config.judge.model,
   maxTokens: config.judge.maxTokens,
   timeoutMs: config.judge.timeoutMs,
+  caseIndexDir: path.join(config.dataDir, 'case-index'),
 });
 
 const deps: PipelineDeps = {
@@ -220,6 +221,7 @@ async function reloadConfig(reason: string): Promise<string> {
       model: next.judge.model,
       maxTokens: next.judge.maxTokens,
       timeoutMs: next.judge.timeoutMs,
+      caseIndexDir: path.join(next.dataDir, 'case-index'),
     });
     deps.screener = screener;
     deps.judge = judge;
