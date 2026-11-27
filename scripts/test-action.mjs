@@ -1,6 +1,6 @@
 // M2b 动作链路自测：node scripts/test-action.mjs
 // 全部用假 client（只记录调用参数，一条消息都不发）+ 真实 StateStore（临时目录），
-// 另加两条真 pipeline 断言（升 3 绕过冷却 / 其余冷却路径仍有效）。
+// 另加两条真 pipeline 断言（3 档也受冷却 / 其余冷却路径仍有效）。
 // 退出码 0 = 全过。
 import assert from 'node:assert/strict';
 import { promises as fsp } from 'node:fs';
@@ -82,13 +82,13 @@ function decision(over = {}) {
     hits: ['广告'],
     degraded: false,
     cooledDown: false,
-    escalatedToThree: false,
+    impact: 'harm',
     ...over,
   };
 }
 /**
- * 秒杀级判定（2026-11-18 用户拍板）：只有 REDLINE / R11 / R3 真 3 档才发 3 级证据私聊，
- * 次数升 3 的辱骂/涉黄不再私聊。测试里用 R11 代表秒杀级。
+ * 炸群级判定（2026-11-27 用户拍板，延续 2026-11-18 的「只有秒杀级才私聊」）：
+ * 红线 / R11 / R3 的 3 档才发证据私聊。测试里用 R11 的 3 档代表炸群级。
  */
 function instant(over = {}) {
   return decision({ rule: 'R11', severity: 3, action: 'escalate', ...over });
@@ -411,18 +411,17 @@ function pipeHarness(store) {
   return { h, deps, ctx: { ring } };
 }
 
-await test('13) 升 3 绕过冷却：5 分钟内同群同条款第 2 条 action=escalate', async () => {
+await test('13) 3 档也受冷却：5 分钟内同群同条款第 2 条 action=none、cooledDown=true', async () => {
   const { store } = await newStore();
   const { h, deps, ctx } = pipeHarness(store);
-  h.nextJudge = () => ({ severity: 2, confidence: 0.9, reason: '假终审', rule: 'R4', degraded: false });
+  h.nextJudge = () => ({ severity: 3, confidence: 0.9, reason: '假终审', rule: 'R11', degraded: false });
   const first = await handleMessage(groupMsg({ text: '肢解' }), ctx, deps);
-  assert.equal(first.decision.action, 'warn');
+  assert.equal(first.decision.action, 'escalate');
   assert.equal(first.decision.cooledDown, false);
   const second = await handleMessage(groupMsg({ text: '肢解' }), ctx, deps);
-  assert.equal(second.decision.severity, 3, '同群同条款第 2 次升 3');
-  assert.notEqual(second.decision.action, 'none', '升 3 那次不许被冷却吞掉');
-  assert.equal(second.decision.action, 'escalate');
-  assert.equal(second.decision.cooledDown, false);
+  assert.equal(second.decision.severity, 3, '3 档的档位不变');
+  assert.equal(second.decision.action, 'none', '3 档同样受冷却：5 分钟内第 2 条不动手');
+  assert.equal(second.decision.cooledDown, true);
 });
 
 await test('14) 冷却其余路径仍有效：OTHER 条款 5 分钟内第 2 条 = none', async () => {
@@ -598,7 +597,7 @@ await test('21) groupSilent=true ⇒ 群内一条都不发，3 级私聊证据�
   const priv = client.calls.filter((c) => c.scope === 'private');
   assert.equal(priv.length, 1, '3 级证据私聊照发');
   assert.equal(rep.status, 'sent');
-  assert.match(segText(priv[0].message), /3 级证据/);
+  assert.match(segText(priv[0].message), /炸群级证据/);
 });
 
 await test('22) groupSilent=true ⇒ 2 级群里静音后一条都不发', async () => {
@@ -626,7 +625,7 @@ await test('23) groupSilent=true ⇒ 3 级私聊失败也不许群内兜底', as
 });
 
 // ------------------------------------- 只有秒杀级才发 3 级证据（2026-11-18 用户拍板）
-await test('24) 非秒杀级升 3（R4 辱骂第 2 次）⇒ 只群内警示，不发证据私聊', async () => {
+await test('24) 非炸群级的 3 档（R4 辱骂）⇒ 只群内警示，不发证据私聊', async () => {
   resetActionState();
   const { store } = await newStore();
   const client = new FakeClient();
@@ -637,19 +636,48 @@ await test('24) 非秒杀级升 3（R4 辱骂第 2 次）⇒ 只群内警示，�
     GROUP,
   );
   assert.equal(client.groupCalls().length, 1, '群内警示照发');
-  assert.equal(client.calls.filter((c) => c.scope === 'private').length, 0, '非秒杀级不私聊');
+  assert.equal(client.calls.filter((c) => c.scope === 'private').length, 0, '非炸群级不私聊');
   assert.equal(rep.sent, 1);
   assert.equal(rep.failures, 0);
 });
 
-await test('25) 秒杀级判定：REDLINE / R11 / R3 真 3 档才算，次数升 3 与 R4/R7 不算', async () => {
-  const { instantKill } = await import('../src/guard/level.ts');
-  assert.equal(instantKill({ rule: 'R3', severity: 3, escalatedToThree: false }), true, 'R3 真 3 档是秒杀');
-  assert.equal(instantKill({ rule: 'R3', severity: 3, escalatedToThree: true }), false, '次数升 3 不算秒杀');
-  assert.equal(instantKill({ rule: 'R4', severity: 3, escalatedToThree: false }), false, '辱骂不通知');
-  assert.equal(instantKill({ rule: 'REDLINE', severity: 0, escalatedToThree: false }), true, '红线恒秒杀');
-  assert.equal(instantKill({ rule: 'R11', severity: 3, escalatedToThree: false }), true, '开盒人肉秒杀');
-  assert.equal(instantKill({ rule: 'R7', severity: 3, escalatedToThree: false }), false, '涉黄不通知');
+await test('25) 后果级：红线 / R11 / R3 的 3 档才是炸群，R4、R7 不是，强度 0 一律不算；通知跟着策略表走', async () => {
+  const { impactOf, shouldNotify, DEFAULT_POLICY } = await import('../src/guard/level.ts');
+  assert.equal(impactOf({ rule: 'R3', severity: 3 }), 'groupRisk', 'R3 的 3 档是炸群级');
+  assert.equal(impactOf({ rule: 'R3', severity: 2 }), 'atmosphere', 'R3 的口嗨（1–2 档）只是氛围');
+  assert.equal(impactOf({ rule: 'R4', severity: 2 }), 'harm', '针对群友的辱骂是伤人');
+  assert.equal(shouldNotify({ rule: 'R4', severity: 3 }), false, '辱骂不通知');
+  assert.equal(impactOf({ rule: 'REDLINE', severity: 0 }), 'none', '红线判 0 档不是炸群（旧口径恒秒杀）');
+  assert.equal(shouldNotify({ rule: 'REDLINE', severity: 0 }), false, '所以也不通知');
+  assert.equal(shouldNotify({ rule: 'R11', severity: 3 }), true, '开盒人肉即时通知');
+  assert.equal(shouldNotify({ rule: 'R11', severity: 0 }), false, '判 0 档的开盒（游戏语境）不通知——旧口径这里会报秒杀');
+  assert.equal(impactOf({ rule: 'R7', severity: 2 }), 'harm', 'R7 归伤人');
+  assert.equal(shouldNotify({ rule: 'R7', severity: 3 }), false, '涉黄不通知（2026-11-18 的决定不变）');
+  assert.equal(
+    shouldNotify({ rule: 'R4', severity: 3 }, { ...DEFAULT_POLICY, harm: { notify: 'instant' } }),
+    true,
+    '策略表把伤人改成即时，就按表走',
+  );
+});
+
+await test('26) guard.policy：没写就是 炸群=即时 / 伤人=日报 / 氛围=不通知；写了坏值 loadConfig 报出来', async () => {
+  for (const level of ['groupRisk', 'harm', 'atmosphere']) {
+    assert.ok(['instant', 'digest', 'none'].includes(config.guard.policy[level].notify), '真实配置的 ' + level + ' 必须是合法通知方式');
+  }
+
+  const raw = JSON.parse(await fsp.readFile(CONFIG_PATH, 'utf8'));
+  const withPolicy = path.join(tmpRoot, 'policy-ok.json');
+  raw.guard.policy = { harm: { notify: 'instant' } };
+  await fsp.writeFile(withPolicy, JSON.stringify(raw));
+  const okCfg = loadConfig({ ...process.env, GUARD_CONFIG_PATH: withPolicy });
+  assert.equal(okCfg.guard.policy.harm.notify, 'instant', '写了的那级按写的来');
+  assert.equal(okCfg.guard.policy.groupRisk.notify, 'instant', '没写的级沿用默认');
+  assert.equal(okCfg.guard.policy.atmosphere.notify, 'none', '没写的级沿用默认');
+
+  const badPolicy = path.join(tmpRoot, 'policy-bad.json');
+  raw.guard.policy = { groupRisk: { notify: 'sms' } };
+  await fsp.writeFile(badPolicy, JSON.stringify(raw));
+  assert.throws(() => loadConfig({ ...process.env, GUARD_CONFIG_PATH: badPolicy }), /guard\.policy\.groupRisk\.notify/);
 });
 
 if (failures.length === 0) {

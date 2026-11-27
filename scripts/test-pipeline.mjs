@@ -319,7 +319,7 @@ await test('5) screen suspicious/clean/unknown 三条分支', async () => {
   assert.equal(s4.h.judgeInputs[0].channel, 'sample');
 });
 
-// --------------------------------------------------- 6 degraded 不计数不升级
+// --------------------------------------------------- 6 degraded 不计数、不影响后续档位
 await test('6) degraded ⇒ 记录 degraded、action=none、不 bumpDailyCount', async () => {
   const { store, h } = await fresh();
   h.nextJudge = () => degraded();
@@ -333,7 +333,7 @@ await test('6) degraded ⇒ 记录 degraded、action=none、不 bumpDailyCount',
   assert.equal(store.dailyCount(GROUP, 'R4'), 0, 'degraded 不许 bumpDailyCount');
   h.nextJudge = () => ok(2, 0.9, 'R4');
   const res4 = await handleMessage(groupMsg({ text: '肢解刷屏' }), h.ctx, h.deps);
-  assert.equal(res4.decision.severity, 2, '前 3 次降级不得把第 4 次升到 3');
+  assert.equal(res4.decision.severity, 2, '前 3 次降级不影响第 4 次的档位');
   assert.equal(res4.decision.action, 'warn');
 });
 
@@ -380,10 +380,10 @@ await test('7) 门槛：REDLINE 0.55 none / 0.65 escalate；R4 0.7 none / 0.8 �
   assert.equal(g.decision.action, 'none', '2 档仍用 0.75，0.62 不够');
 });
 
-// --------------------------------------------------------------- 8 升 3 级
-await test('8) 升 3 级：第 1 次 warn，冷却窗外第 2 次 escalate', async () => {
+// ------------------------------------------- 8 拿掉次数升档（2026-11-27 用户拍板）
+await test('8) 不再按次数升档：冷却窗外同群同条款第 2 次仍是 2 档 warn，当日计数照记', async () => {
   let fakeNow = new Date(2026, 4, 1, 12, 0, 0);
-  const { h } = await fresh({ now: () => fakeNow });
+  const { store, h } = await fresh({ now: () => fakeNow });
   h.nextJudge = () => ok(2, 0.9, 'R4');
   const first = await handleMessage(groupMsg({ text: '肢解' }), h.ctx, h.deps);
   assert.equal(first.decision.severity, 2);
@@ -392,27 +392,29 @@ await test('8) 升 3 级：第 1 次 warn，冷却窗外第 2 次 escalate', asy
 
   fakeNow = new Date(fakeNow.getTime() + 5 * 60 * 1000 + 1000);
   const second = await handleMessage(groupMsg({ text: '肢解' }), h.ctx, h.deps);
-  assert.equal(second.decision.severity, 3, '同群同人同条款第 2 次升 3');
-  assert.equal(second.decision.action, 'escalate');
+  assert.equal(second.decision.severity, 2, '同群同人同条款第 2 次不再升 3');
+  assert.equal(second.decision.action, 'warn');
+  assert.equal(second.decision.cooledDown, false, '冷却窗外照常动手');
+  assert.equal(store.dailyCount(GROUP, 'R4'), 2, '当日计数照记（留给日报与统计）');
+  assert.doesNotMatch(second.decision.reason, /升 3/, '理由里不该再出现升档说明');
 });
 
-await test('8b) 升 3 复核门槛：第 2 次但置信度 0.62 < 0.75 保持 1 档', async () => {
-  // 2026-11-13 用户拍板：1 档 0.60 的轻度判词不许被次数规则硬抬成 3 级证据私聊
+await test('8b) 1 档第 2 次仍是 1 档 remind（旧口径这里会复核 3 档门槛）', async () => {
   let fakeNow = new Date(2026, 4, 1, 13, 0, 0);
   const { h } = await fresh({ now: () => fakeNow });
   h.nextJudge = () => ok(1, 0.62, 'R4');
   await handleMessage(groupMsg({ text: '肢解' }), h.ctx, h.deps);
   fakeNow = new Date(fakeNow.getTime() + 5 * 60 * 1000 + 1000);
   const second = await handleMessage(groupMsg({ text: '肢解' }), h.ctx, h.deps);
-  assert.equal(second.decision.severity, 1, '置信度 0.62 < 0.75，不升 3');
+  assert.equal(second.decision.severity, 1, '第 2 次仍是 1 档');
   assert.equal(second.decision.action, 'remind');
-  assert.match(second.decision.reason, /本应升 3 档/);
+  assert.doesNotMatch(second.decision.reason, /升 3|本应升 3 档/);
 });
 
 // --------------------------------------------------------------- 9 冷却
 await test('9) 冷却：5 分钟内第 2 次 ⇒ judge 照调、action=none、cooledDown=true、记录照写', async () => {
-  // 用 OTHER：它不参与「当日同群同条款第 2 次升 3」计数（见 pipeline.ts 的 countsForEscalation）。
-  // 用 R4 的话第 2 条会被那条用户拍板的例外升到 3 级并绕过冷却，这里就测不到冷却本身了 —— 那个例外由第 8 条守着。
+  // 用 OTHER 只是为了不依赖当日计数；冷却对所有条款一致（2026-11-27 起没有「升 3 绕过冷却」的例外，
+  // 3 档也受冷却，那条断言在 test-action 第 13 条）。
   const { h } = await fresh();
   h.nextJudge = () => ok(2, 0.9, 'OTHER');
   await handleMessage(groupMsg({ text: '肢解' }), h.ctx, h.deps);
@@ -453,7 +455,7 @@ await test('11) report 通道：预算已耗尽仍送审；5 分钟内第二次�
   const rep2 = await handleReport(groupMsg({ text: '/举报 又来了' }), h.ctx, h.deps);
   assert.equal(h.judgeCalls, before + 2);
   assert.equal(rep2.decision.cooledDown, false, '举报不受冷却');
-  assert.equal(rep2.decision.action, 'escalate', '冷却没压掉举报的动作');
+  assert.equal(rep2.decision.action, 'warn', '冷却没压掉举报的动作（2 档照常警告，不再被次数抬成 escalate）');
 });
 
 // --------------------------------------------------------------- 12 引用原文
@@ -604,7 +606,7 @@ await test('17) guard.caps.R9=0 ⇒ R9 命中封 0 档、照常送云、不出�
   assert.match(res.decision.reason, /封顶 0 档/);
   assert.equal(res.record.severity, 0, '记录里也是封顶后的档');
   assert.equal(res.record.action, 'none');
-  // 同条款当日第二次：被封顶的条款连「升 3 必须出手」也不许突破
+  // 同条款当日第二次：封顶照旧，仍是 0 档
   const again = await handleMessage(groupMsg({ text: '还是bhhs', messageId: 20002 }), h.ctx, h.deps);
   assert.equal(again.decision.severity, 0);
   assert.equal(again.decision.action, 'none');
@@ -687,6 +689,42 @@ await test('21) 举报通道：云端指回的原话片段写进记录 span（�
   h2.nextJudge = () => ({ severity: 0, confidence: 0, reason: '网络失败', rule: 'OTHER', degraded: true, span: '我弄死你' });
   const res2 = await handleReport(msg, h2.ctx, h2.deps);
   assert.equal(res2.record.span, undefined, '降级记录不许带 span');
+});
+
+// ------------------------------------------- 22 后果级落记录（2026-11-27 用户拍板）
+await test('22) impact 随判定落记录：R4 2 档=伤人、R3 3 档=炸群、R3 1 档=氛围；强度 0 不写', async () => {
+  const a = await fresh();
+  a.h.nextJudge = () => ok(2, 0.9, 'R4');
+  const ra = await handleMessage(groupMsg({ text: '肢解' }), a.h.ctx, a.h.deps);
+  assert.equal(ra.decision.impact, 'harm');
+  assert.equal(ra.record.impact, 'harm');
+
+  const b = await fresh();
+  b.h.nextJudge = () => ok(3, 0.9, 'R3');
+  const rb = await handleMessage(groupMsg({ text: '肢解' }), b.h.ctx, b.h.deps);
+  assert.equal(rb.decision.impact, 'groupRisk');
+
+  const c = await fresh();
+  c.h.nextJudge = () => ok(1, 0.9, 'R3');
+  const rc = await handleMessage(groupMsg({ text: '肢解' }), c.h.ctx, c.h.deps);
+  assert.equal(rc.decision.impact, 'atmosphere');
+
+  const d = await fresh();
+  d.h.nextJudge = () => ok(0, 0.9, 'R11');
+  const rd = await handleMessage(groupMsg({ text: '肢解' }), d.h.ctx, d.h.deps);
+  assert.equal(rd.decision.impact, 'none', '判 0 档就是无违规');
+  assert.equal('impact' in rd.record, false, '强度 0 不写 impact，老读法不受影响');
+});
+
+await test('23) R11 判 0 档且置信 0.9：记录照写，但按新口径不通知（旧口径会报秒杀）', async () => {
+  const { shouldNotify } = await import('../src/guard/level.ts');
+  const { h } = await fresh();
+  h.nextJudge = () => ({ severity: 0, confidence: 0.9, reason: '游戏语境，非开盒', rule: 'R11', degraded: false });
+  const res = await handleMessage(groupMsg({ text: '肢解' }), h.ctx, h.deps);
+  assert.equal(res.record.rule, 'R11');
+  assert.equal(res.record.severity, 0);
+  assert.equal(res.decision.action, 'none');
+  assert.equal(shouldNotify(res.decision), false, '判 0 档的 R11 不是炸群级');
 });
 
 await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});

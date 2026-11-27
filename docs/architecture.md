@@ -74,7 +74,7 @@ pipeline.handleMessage()
    ├─ record.ts → violations.jsonl（先落盘，落盘失败不影响处置）
    ├─ action.ts → 群里提醒/警告 / 私聊证据包
    ├─ sent.ts   → sent.jsonl（实际发出的内容）
-   └─ level.ts  → instantKill 才私聊叫醒主人
+   └─ level.ts  → 后果级为炸群（shouldNotify）才私聊叫醒主人
 ```
 
 "先落盘再动手"：记录是证据动作，写失败只报错不阻断；处置是外发动作，失败会回落到"在群里 @主人"的兜底文案。
@@ -90,7 +90,7 @@ pipeline.handleMessage()
 | 判定 | `guard/screen.ts` | Ollama 粗筛、举证式提示词、证据闸门 | `screener.screen()` → `ScreenResult` |
 | 判定 | `guard/judge.ts` | 云端终审、system prompt、JSON 解析与降级 | `judge.judge()` → `JudgeResult` |
 | 判定 | `guard/pipeline.ts` | 主流程、四道闸、记录构造、举报通道 | `handleMessage()` / `handleReport()` |
-| 判定 | `guard/level.ts` | 秒杀级（要不要私聊叫醒主人） | `instantKill()` |
+| 判定 | `guard/level.ts` | 后果级（氛围 / 伤人 / 炸群）与通知策略（要不要私聊叫醒主人） | `impactOf()` / `shouldNotify()` |
 | 判定 | `guard/silentSex.ts` | 色情条款的静默闸门 | 分"群里出声"与"只私聊" |
 | 判定 | `guard/learn.ts` | 从 `span` 学词、挡板与审计 | `recordLearned()` |
 | 判定 | `guard/sample.ts` | 确定性抽样 | `drawSample()` / `describeDraw()` |
@@ -110,30 +110,31 @@ console/server ─→ state(只读 snapshot), config, procs, envFile, watchdog, 
 
 ## 5. 数据契约
 
-全部类型在 `guard/types.ts`（163 行，纯类型无逻辑）：
+全部类型在 `guard/types.ts`（178 行，纯类型无逻辑）：
 
 | 类型 | 关键字段 | 用途 |
 |---|---|---|
 | `RuleId` | `REDLINE` / `R3`–`R11` / `OTHER` | 条款枚举，对外文案由 `action.ruleLabel()` 翻译成人话 |
-| `Severity` | `0`–`3` | 四档 |
+| `Severity` | `0`–`3` | 强度（0 只记录 / 1 轻 / 2 中 / 3 重）；2026-11-27 起只表示内容多重，不直接决定通知 |
+| `Impact` | `none` / `atmosphere` / `harm` / `groupRisk` | 后果级：无违规 / 氛围 / 伤人 / 炸群，由条款 + 强度算出，通知跟着它走 |
 | `Channel` | `keyword` / `link` / `screen` / `gated` / `report` / `sample` | 这条判定从哪条路进来，用于统计与复盘 |
 | `ScreenResult` | `verdict`(`clean`/`suspicious`/`unknown`) `rule` `score` `evidence` `reason` `degraded` | 本地粗筛结果；`unknown` 表示"没筛成"，**不许当 clean 放行** |
 | `ContextItem` | `messageId` `userId` `nickname` `time` `text` `images` `isTarget` | 送终审的上下文条目，`text` 已归一化，图片位置留 `[image]` |
 | `KeywordHit` | `rule` `word` `kind` `mustJudge` | `kind` ∈ `redline`/`rule`/`link`/`flood`/`alarm`/`hint`/`gated` |
 | `JudgeInput` | `channel` `target` `context` `rulesText` `keywordHits` | 云端输入 |
 | `JudgeResult` | `severity` `confidence` `reason` `rule` `extraRules` `span` `degraded` | 云端输出；`span` 是原话片段，供学词 |
-| `Decision` | `channel` `rule` `severity` `confidence` `action` `hits` `degraded` `cooledDown` `escalatedToThree` | 内部决策，`action` ∈ `none`/`remind`/`warn`/`escalate`/`mute`/`notify` |
+| `Decision` | `channel` `rule` `severity` `confidence` `action` `hits` `degraded` `cooledDown` `impact` | 内部决策，`action` ∈ `none`/`remind`/`warn`/`escalate`/`mute`/`notify` |
 | `ViolationRecord` | 见下 | 落盘的一行 |
 
 `ViolationRecord` 的字段就是 `violations.jsonl` 的一行（`text` 截到 200 字）：
 
 ```
-ts groupId userId nickname messageId channel text rule extraRules severity confidence
+ts groupId userId nickname messageId channel text rule extraRules severity [impact] confidence
 reason keywords action cooledDown degraded [sampled sampleRoll sampleRate]
 [hintRule screenScore screenEvidence screenReason] [span] [sentText]
 ```
 
-方括号里是可选的证据字段：抽样三联（`sampled`/`sampleRoll`/`sampleRate`）让任何人都能用 `sample.ts` 的算法离线复算"这条该不该送云"；`hintRule`/`screenScore`/`screenEvidence`/`screenReason` 记录粗筛当时说了什么，用于之后调提示词；`span` 是举报通道拿到的原话片段。
+方括号里是可选的证据字段：抽样三联（`sampled`/`sampleRoll`/`sampleRate`）让任何人都能用 `sample.ts` 的算法离线复算"这条该不该送云"；`hintRule`/`screenScore`/`screenEvidence`/`screenReason` 记录粗筛当时说了什么，用于之后调提示词；`span` 是举报通道拿到的原话片段。`impact` 是后果级，只在强度 ≥ 1 时写（2026-11-27），老记录没有它。
 
 `sent.jsonl` 单独一份：记录实际发出去的文案。判定记录回答"为什么这么判"，`sent.jsonl` 回答"机器人到底在群里说了什么"——群主投诉的时候要先能看后者。
 
@@ -145,7 +146,7 @@ reason keywords action cooledDown degraded [sampled sampleRoll sampleRate]
 2. **换日只换日期**。`rolloverIfNeeded()` 比对 `localDate(now)` 与快照的 `date`，不同就整体重置为当日空态（预算归零、计数清空、冷却保留与否按实现），并在下一次落盘时写回。所有读写入口（`snapshot` / `takeBudget` / `isCooling` / `bumpDailyCount` / `dailyCount` / `bumpRejectReport`）都会先调它，所以跨零点不需要定时器。
 3. **落盘串行且容错**。`persist()` 用 promise `chain` 串起来，避免两次写交错出半截 JSON。`init()` 读不到文件就从空态起跑并新建；读到坏 JSON 就把原文件 `quarantine` 成备份再空态起跑。**状态丢了不影响判定正确性，只影响预算与冷却**——所以 `index.ts` 里 `StateStore` 建失败也继续跑。
 
-计数的 key 是 `${groupId}:${rule}:${date}`，与快照的 `counters` 一起落盘，因此"当日同群同条款第 2 次升 3 档"这条规则在重启后依然成立。
+计数的 key 是 `${groupId}:${rule}:${date}`，与快照的 `counters` 一起落盘，因此当日同群同条款的计数在重启后依然成立。计数只用于统计与日报，2026-11-27 起不再抬档位。
 
 ## 7. 抽样与降级
 
@@ -174,20 +175,20 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 
 ## 8. 处置模型
 
-四档，档位由终审给，会被 `guard.caps` 压顶（照常送云，只压档位，例如某条款封 0 档就永远只记录）：
+四档，档位由终审给，会被 `guard.caps` 压顶（照常送云，只压档位，例如某条款封 0 档就永远只记录）。2026-11-27 起档位只表示"内容多重"，私不私聊由后果级决定（见下方"后果级与通知"）：
 
 | 档 | 动作 | 落地形态 |
 |---|---|---|
 | 0 | 只记录 | 写 `violations.jsonl`，群里一个字不发 |
 | 1 | @提醒 | 群里回复该消息，附条款名 |
-| 2 | @警告 | 群里回复并点名条款；同日同群同条款第 2 次自动升 3 档（`escalatedToThree`） |
-| 3 | 升级 | 私聊管理员 + 主人，附证据包（原文、上下文、命中的条款与理由） |
+| 2 | @警告 | 群里回复并点名条款 |
+| 3 | 公开警示 | 群里发一条不 @ 当事人的警示；后果级为炸群时另私聊收件人发证据 |
 
 三道附加闸：
 
-- **冷却**：同群同人 5 分钟（`COOLDOWN_MS`），冷却中的判定不进群，仍记录且标 `cooledDown`。
+- **冷却**：同群同人 5 分钟（`COOLDOWN_MS`），冷却中的判定不进群，仍记录且标 `cooledDown`。对所有档一视同仁（2026-11-27 起没有"升 3 绕过冷却"的例外）。
 - **静默闸门**（`silentSex.ts`）：色情类条款（R7 / REDLINE）只有"极端"文字才在群里出声，其余群里一字不发、私聊照发。七组判据：交易、招嫖、站点、猥亵、长篇、导流、换脸；未成年/恋童、口嗨绕词、新闻讨论只走私聊。词表在 `guard.silentSex.extreme`，站点与长篇两组是谓词判定，词表留空。
-- **秒杀级**（`level.ts`）：只有 `REDLINE`、`R11`（开盒人肉）、以及 R3 的**真 3 档**（不是被次数规则抬上来的）才私聊叫醒主人。被"第 2 次升 3 档"抬上去的 R4 辱骂、R7 色情不算秒杀，不私聊、不发证据包。
+- **后果级与通知**（`level.ts`，2026-11-27）：判定只回答发生了什么——`impactOf()` 按条款与强度给出 `atmosphere`（氛围）/ `harm`（伤人）/ `groupRisk`（炸群），强度 0 是 `none`。要不要私聊由 `guard.policy` 决定，默认只有炸群级即时通知（红线、R11、R3 的 3 档），且置信度要过档位门槛。伤人级配的是 `digest`，日报未做，等同不通知。"同日同群同条款第 2 次自动升 3 档"已拿掉。
 
 接收人解析顺序：`GUARD_GROUP_OWNERS` 里该群的定向接收人 → 全局 `OWNER_QQ`；管理员 = `ADMIN_QQ` ∪ `config.notify.adminQqs`；通知人 = `NOTIFY_QQ` ∪ `config.notify.recipients`，通知人零权限（不进运维名单、不豁免、不收私聊收件箱）。
 
@@ -235,7 +236,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 
 ## 11. 配置与热加载
 
-`index.ts` 的 `startConfigWatcher()` 盯三个文件：`config.json`、`.env`、`data/learned-keywords.json`。变化后 900ms 防抖调 `reloadConfig(reason)`，只替换纯数据（词表、阈值、预算、端点、规则原文、caps、白名单、接收人），不重建连接。需要重启才生效的：`ONEBOT_WS_URL`、`ONEBOT_TOKEN`、`dataDir`。手动触发：`#test reload`。
+`index.ts` 的 `startConfigWatcher()` 盯三个文件：`config.json`、`.env`、`data/learned-keywords.json`。变化后 900ms 防抖调 `reloadConfig(reason)`，只替换纯数据（词表、阈值、预算、端点、规则原文、caps、通知策略、白名单、接收人），不重建连接。需要重启才生效的：`ONEBOT_WS_URL`、`ONEBOT_TOKEN`、`dataDir`。手动触发：`#test reload`。
 
 这个设计让"改阈值、补词表"不必断线重连 QQ——改词表是最高频的运维动作，断线重连会丢消息。
 
@@ -250,21 +251,22 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `data/console/bot.log` / `napcat.log` | 进程层发生了什么（启动参数、降级、重连、错误） |
 | `data/<YYYYMMDD>.jsonl`（`collect`） | 原始事件长什么样（含原文与群号，仅服务器本地） |
 
-启动日志一次性打全当前姿态：dryRun 开关、守卫群数、抽样率、采集开关、`#test` 运维名单、收件箱、条款封顶、按群定向接收人、热加载状态。出问题先看这一屏。
+启动日志一次性打全当前姿态：dryRun 开关、守卫群数、抽样率、采集开关、`#test` 运维名单、收件箱、条款封顶、通知策略、按群定向接收人、热加载状态。出问题先看这一屏。
 
 ## 13. 测试矩阵
 
-测试都是 `node` 直接跑的脚本，无框架、无 mock 库，自带断言。实测（2026-11-25，Node v24.19.0）：
+测试都是 `node` 直接跑的脚本，无框架、无 mock 库，自带断言。实测（2026-11-27，Node v24.20.0）：
 
 | 脚本 | 覆盖 | 结果 |
 |---|---|---|
 | `npm run check` | 全量类型检查 | 0 错 |
 | `scripts/test-rules.mjs` | 归一化、四档优先级、玩笑白名单、口头语、游戏语境、豁免 | 119 条断言全过 |
 | `scripts/test-state.mjs` | 双预算原子性、冷却、计数 key、换日、损坏恢复、`GUARD_GROUP_OWNERS` 解析 | 17 条全过 |
-| `scripts/test-pipeline.mjs` | 11 步主流程、抽样、封顶、举报通道与 `span` 落记录 | 28 项全过 |
-| `scripts/test-action.mjs` | 文案、档位、升级规则、秒杀级边界 | 30 条全过 |
+| `scripts/test-pipeline.mjs` | 11 步主流程、抽样、封顶、举报通道与 `span` 落记录、后果级落记录 | 30 项全过 |
+| `scripts/test-action.mjs` | 文案、档位、冷却、后果级通知策略、`guard.policy` | 31 条全过 |
 | `scripts/test-screen-gate.mjs` | 证据闸门（空证据降 `clean`） | 8 条断言全过 |
 | `scripts/test-learn.mjs` | 学词挡板、重复、并入 `gated` | 4 过 1 失败（见下） |
+| `scripts/replay-notify.mjs` | 用历史记录重放，对比改造前后两套通知口径（只读，不写文件） | 退出码 0 = 新口径没有多出通知、判 0 档通知为 0 |
 
 已知失败（唯一一条）：`test-learn` 第 3 项"当日上限"。夹具把 20 条审计行的时间戳写成固定值 `2026-11-02T09:40:00+08:00`（脚本第 31 行 `TS`），而 `recordLearned()` 只统计 `localDate(now)` 当天的审计行（`learn.ts` 第 153/192 行），跨天后当天计数为 0，于是"应该被上限拦住"的那次收词仍然成功，断言失败。这是夹具与时间耦合，不是学词逻辑缺陷。修法：夹具时间戳改用当天，或断言传 `now` 覆盖。
 
@@ -299,4 +301,5 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 - **换协议端**：任何 OneBot v11 正向 WS 实现，改 `ONEBOT_WS_URL`。
 - **多实例**：不同 `GUARD_CONFIG_PATH` + 不同 `dataDir` + 不同端口，互不干扰。
 - **加条款**：`RuleId` 加枚举 → `action.RULE_TITLES` 加人话 → `rulesText` 加原文 → 词表加词 → 测试补断言。
-- **加处置档**：`Severity` 与 `actionOf()` 一起改，注意 `caps` 与 `instantKill` 的边界要跟着复核。
+- **加处置档**：`Severity` 与 `actionOf()` 一起改，注意 `caps` 与 `impactOf()` 的边界要跟着复核。
+- **调通知口径**：改 `config.json` 的 `guard.policy`（热加载生效）；要改后果级的归类规则则改 `level.ts` 的 `impactOf()`，并重跑 `replay-notify.mjs` 看通知集合变了多少。

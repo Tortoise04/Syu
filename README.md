@@ -53,6 +53,8 @@
 | 11 | 粗筛 `unknown`（没筛成，绝不当 clean 放行） | 按时间档抽样（0–8 点 0.01，其余 0.05），没抽中记 `degraded` |
 
 命中后到出手之间还有四道闸：预算（全局 / 单群双上限，任一满即不出手，记 `budgetOut`）、置信度门槛（低于阈值只记录）、同群同人 5 分钟冷却、条款封顶 `guard.caps`（照常送云，只压档位）。
+
+通知另算，不跟档位走：判定先按条款和强度归入后果级（氛围 / 伤人 / 炸群），只有炸群级（红线 / R11 / R3 的 3 档）即时私聊收件人，由 `guard.policy` 配置；氛围、伤人两级只记录。强度 0 一律不通知。
 抽样用确定性哈希（`sha1(groupId:messageId:salt)` 前 8 位十六进制 / 2^32），同一条消息任何人都能复算出同一个 `roll`，所以记录里的 `sampleRoll` / `sampleRate` 可以离线复核。
 
 @机器人 或引用消息即走举报通道：不受预算与冷却限制，只按人按日计数，上下文取被引消息前后各 5 条（无引用则最近 10 条），终审返回的 `span` 原话片段会进学词流程（`learned-keywords.json`，进 `gated` 档，当日上限 20 条）。
@@ -61,20 +63,20 @@
 
 ```
 src/
-  index.ts            621  装配与生命周期：读配置、建 OneBot 客户端、跑管线、热加载、优雅退出
-  config.ts          1249  配置装载与校验（.env + config.json 合并、默认值、类型）
+  index.ts            632  装配与生命周期：读配置、建 OneBot 客户端、跑管线、热加载、优雅退出
+  config.ts          1313  配置装载与校验（.env + config.json 合并、默认值、类型）
   state.ts            284  当日状态：双预算、冷却、按条款计数、零点换日、串行落盘
   collect.ts          113  原始事件落盘（默认关闭，仅服务器本地）
   inbox.ts            127  主人私聊收件箱（只收原文，不判定）
   log.ts               57  日志
   guard/
-    types.ts          163  全部纯类型：RuleId / Severity / Channel / ScreenResult / JudgeResult / Decision / ViolationRecord
+    types.ts          178  全部纯类型：RuleId / Severity / Impact / Channel / ScreenResult / JudgeResult / Decision / ViolationRecord
     rules.ts          832  词表归一化、扫描与优先级、玩笑白名单、口头语、游戏语境、消息抽取、豁免判定、环形缓冲
     screen.ts         295  Ollama 粗筛（A+B 举证式提示词，空证据一律降 clean）
     judge.ts          373  云端终审：system prompt、群规原文、条款口径、JSON 解析与降级
-    pipeline.ts       824  判定主流程（上表 11 步）、预算与冷却闸、记录构造、举报通道
-    action.ts         609  处置执行：文案、@提醒/警告、升级、私聊证据包、接收人解析
-    level.ts           12  秒杀级判定（哪些判定值得私聊叫醒主人）
+    pipeline.ts       808  判定主流程（上表 11 步）、预算与冷却闸、记录构造、举报通道
+    action.ts         617  处置执行：文案、@提醒/警告、升级、私聊证据包、接收人解析
+    level.ts           68  后果级与通知策略（哪些判定值得私聊叫醒主人）
     silentSex.ts      135  色情静默闸门（极端文字才在群里出声，其余只私聊）
     learn.ts          225  从举报的 span 学词（挡板：长度、条款、重复、当日上限）
     sample.ts         110  确定性抽样
@@ -152,22 +154,27 @@ npm run console                         # 另一个终端：控制台 http://127
 | `npm run check` | `tsc --noEmit` 全量类型检查 |
 | `node scripts/test-rules.mjs` | 词表扫描、优先级、白名单、口头语、豁免 |
 | `node scripts/test-state.mjs` | 双预算、冷却、计数、换日、损坏恢复 |
-| `node scripts/test-pipeline.mjs` | 判定主流程 11 步、抽样、封顶、举报通道 |
-| `node scripts/test-action.mjs` | 处置文案、档位、升级规则、秒杀级 |
+| `node scripts/test-pipeline.mjs` | 判定主流程 11 步、抽样、封顶、举报通道、后果级落记录 |
+| `node scripts/test-action.mjs` | 处置文案、档位、冷却、后果级通知策略、`guard.policy` |
 | `node scripts/test-screen-gate.mjs` | 粗筛证据闸门（空证据降 clean） |
 | `node scripts/test-learn.mjs` | 学词挡板与并入 `gated` |
+| `node scripts/test-cases.mjs` | 判例检索自测（自命中、变体查询、空查询），只读 `data/case-index` |
+| `node scripts/test-case-inject.mjs` | 判例段注入自测（用假端点看 prompt 里有没有判例段） |
+| `node scripts/replay-notify.mjs` | 只读重放历史记录，对比改造前后两套通知口径（`--days=14`），不写文件 |
 
-本机实测（2026-11-25，Node v24.19.0）：
+本机实测（2026-11-27，Node v24.20.0）：
 
 | 检查 | 结果 |
 |---|---|
 | `npm run check` | 0 错（exit 0，无输出） |
 | `test-rules` | 全部通过，119 条断言 |
 | `test-state` | 全部通过，17 条 |
-| `test-pipeline` | 全部 PASS，28 项 |
-| `test-action` | 全部通过，30 条 |
+| `test-pipeline` | 全部 PASS，30 项 |
+| `test-action` | 全部通过，31 条 |
 | `test-screen-gate` | 全部通过，8 条断言 |
 | `test-learn` | 4 条通过、1 条失败（第 3 项"当日上限"，断言用硬编码日期，跨天后失效——夹具问题，不是学词逻辑问题，见[已知边界](#已知边界)） |
+| `test-cases` | 全过，7 项 |
+| `test-case-inject` | 全过，3 项 |
 
 ## 文档索引
 

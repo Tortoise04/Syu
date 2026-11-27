@@ -480,7 +480,7 @@
         </table>
       </div>
       <div class="hint" style="margin-top:8px">
-        <strong>判定流程：</strong>消息 → 本地粗筛（screen）→ 抽签送审（按 sample 概率）→ 云端终审（judge）输出 severity+confidence → 置信度低于门槛降为 S0 → 条款封顶（caps）→ 当日同群同条款第 2 次必升 S3 → 冷却内降为 S0 → 执行（dryRun 开则只记录不真发）。
+        <strong>判定流程：</strong>消息 → 本地粗筛（screen）→ 抽签送审（按 sample 概率）→ 云端终审（judge）输出 severity+confidence → 置信度低于门槛降为 S0 → 条款封顶（caps）→ 冷却内降为 S0 → 执行（dryRun 开则只记录不真发）。<strong>通知：</strong>只有后果级为「炸群」的判定（红线 / R11 / R3 的 3 档）才私聊收件人，由 guard.policy 配置；氛围、伤人两级只记录。
       </div>
     </details>
   </div>

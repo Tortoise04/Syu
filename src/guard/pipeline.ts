@@ -26,6 +26,7 @@ import type { MessageEvent } from '../onebot/types.ts';
 import type { StateStore } from '../state.ts';
 import type { SilentSexConfig } from './silentSex.ts';
 import { extremeSexGroups, isSilentSexRule, looksSexual } from './silentSex.ts';
+import { impactOf } from './level.ts';
 
 /**
  * M2a-D 判定链路：豁免 → 关键词/链接必判 → @举报 → 本地粗筛 → 云终审 → 档位与置信度 → 记录。
@@ -264,6 +265,8 @@ function recordOf(meta: RecordMeta, decision: Decision, extraRules: RuleId[], no
     rule: decision.rule,
     extraRules,
     severity: decision.severity,
+    // 后果级只在强度 ≥ 1 时写（方案 §4）：老记录没有这个字段，读的一侧按 none 处理
+    ...(decision.impact === 'none' ? {} : { impact: decision.impact }),
     confidence: decision.confidence,
     reason: decision.reason,
     keywords: meta.keywords,
@@ -313,7 +316,7 @@ function flatResult(args: FlatArgs): PipeResult {
     hits: args.hits,
     degraded: args.degraded,
     cooledDown: false,
-    escalatedToThree: false,
+    impact: 'none',
   };
   const meta: RecordMeta = {
     groupId: groupIdOf(args.ev),
@@ -455,7 +458,7 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
     meta.span = judged.span.trim();
   }
 
-  // 降级：只记录不动手，不计数也不碰冷却（否则「没结论」会变成「第 2 次升级」）
+  // 降级：只记录不动手，不计数也不碰冷却（没结论不该进统计，也不该占冷却）
   if (judged.degraded) {
     const decision: Decision = {
       channel,
@@ -467,18 +470,18 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
       hits,
       degraded: true,
       cooledDown: false,
-      escalatedToThree: false,
+      impact: 'none',
     };
     return { decision, record: recordOf(meta, decision, [], now) };
   }
 
   const rule: RuleId = judged.rule;
   const confidence = clamp01(judged.confidence);
-  /** OTHER 不参与「当日第 2 次升 3」计数 */
-  const countsForEscalation = rule !== 'OTHER';
+  /** OTHER 不进当日条款计数（计数只留给日报与统计） */
+  const counted = rule !== 'OTHER';
   /**
    * 色情静默命中（2026-11-02 用户拍板）：条款在静默名单里，且本条确实在说色情。
-   * REDLINE 里还有毒品/军火，那些不在这里——它们第 2 次照样升 3 档。
+   * REDLINE 里还有毒品/军火，那些不在这里。
    */
   const silentSexRule = isSilentSexRule(rule, deps.silentSex) && looksSexual(args.text, deps.silentSex);
 
@@ -486,8 +489,6 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
   let action: ActionTaken = 'none';
   let reason = judged.reason.length > 0 ? judged.reason : '终审未给出理由';
   let cooledDown = false;
-  /** 当天同条款第 2 次被升到 3：这一次必须出手，冷却不许吞（用户拍板的例外） */
-  let escalatedToThree = false;
 
   // R11 语境判别（2026-11-03 用户拍板 C 方案）：「box发来」「申请会诊」说的是角色池，不是开盒。
   // 只在「含游戏语境词且不含任何开盒要素词」时生效；出现真名/户籍/社工库/挂人/恶俗 等字样一律照判。
@@ -511,42 +512,24 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
   const threshold = thresholdFor(rule, severity, deps.thresholds);
   const passed = confidence >= threshold;
 
+  // 当日同群同条款计数只留给日报与统计，不再抬档位：
+  // 2026-11-27 用户拍板拿掉「第 2 次升 3 档」——同一句话第二次出现仍是它本来的档。
+  if (counted && (!passed || severity >= 1)) deps.store.bumpDailyCount(groupId, rule);
+
   if (!passed) {
-    // 门槛没过：照常记录、照常计数，但不动手
-    if (countsForEscalation) deps.store.bumpDailyCount(groupId, rule);
+    // 门槛没过：照常记录，但不动手
     reason = `${reason}（置信度 ${confidence.toFixed(2)} < 门槛 ${threshold}）`;
   } else if (severity >= 1) {
-    const count = countsForEscalation ? deps.store.bumpDailyCount(groupId, rule) : 0;
-    if (countsForEscalation && !silentSexRule && count > 1) {
-      // 升 3 前复核 3 档门槛（2026-11-13 用户拍板）：置信度够不上 3 档门槛就不升，
-      // 否则 1 档 0.60 的轻度判词会被「同条款第 2 次必出手」硬抬成 3 级证据私聊。
-      const escalateThreshold = thresholdFor(rule, 3, deps.thresholds);
-      if (confidence >= escalateThreshold) {
-        severity = Math.max(severity, 3) as Severity;
-        escalatedToThree = true;
-      } else {
-        reason = `${reason}（同条款当日第 ${count} 次，本应升 3 档，但置信度 ${confidence.toFixed(2)} < 门槛 ${escalateThreshold}，保持 ${severity} 档）`;
-      }
-    }
-    // 升 3 之后再过一次封顶：被封顶的条款连「升 3 必须出手」这条例外也不许突破
-    const capped = capFor(rule, severity, deps);
-    if (capped.capped) {
-      severity = capped.severity;
-      reason = `${reason}（条款 ${rule} 封顶 ${severity} 档，只记录）`;
-      escalatedToThree = false;
-    }
     action = actionOf(severity);
   }
 
   if (channel !== 'report') {
     // 冷却只压动作不压送审：判定已经走完，这里只决定动不动手
     const key = `${groupId}:${meta.userId}:${rule}`;
-    if (deps.store.isCooling(key) && !escalatedToThree) {
+    // 冷却对所有档一视同仁（2026-11-27：拿掉「升 3 绕过冷却」的例外）
+    if (deps.store.isCooling(key)) {
       action = 'none';
       cooledDown = true;
-    } else if (escalatedToThree) {
-      // 绕过冷却但要刷新窗口，免得窗口一直停在第一次动手那一刻
-      deps.store.touchCooldown(key, COOLDOWN_MS);
     } else if (passed && severity >= 1) {
       deps.store.touchCooldown(key, COOLDOWN_MS);
     }
@@ -567,13 +550,14 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
     channel,
     rule,
     severity,
+    // 后果级按条款 + 强度算（方案 §4）：通知与否到 level.ts 的 shouldNotify 里再定
+    impact: impactOf({ rule, severity }),
     confidence,
     action,
     reason,
     hits,
     degraded: false,
     cooledDown,
-    escalatedToThree,
   };
   return { decision, record: recordOf(meta, decision, judged.extraRules ?? [], now) };
 }
@@ -591,7 +575,7 @@ export async function handleMessage(
   // 2b) 玩笑白名单：整条只剩白名单短语（可带 @/标点/表情）时不判不记、不花预算
   if (isOnlyExemptPhrase(extracted.item.text, deps.exemptPhrases)) return { decision: null };
   // 2c) 「艹」类口头语（2026-11-03 用户拍板）：我艹死你 / 来艹我 / 所有人来艹我 都是玩笑互怼，
-  // 不判不记也就不参与「当天第 2 次升 3」的计数；只有「艹你妈」这类家庭辱骂照判。
+  // 也就不进当日计数；只有「艹你妈」这类家庭辱骂照判。
   if (isCasualCaoTalk(extracted.item.text)) return { decision: null };
 
   const target: ContextItem = { ...extracted.item, isTarget: true };

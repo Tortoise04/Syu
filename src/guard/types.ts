@@ -18,8 +18,18 @@ export type RuleId =
   | 'R11'
   | 'OTHER';
 
-/** 处置档位，见方案第 4 节：0 只记录 / 1 @提醒 / 2 @警告 / 3 私聊管理员+主人 */
+/**
+ * 处置强度，见方案第 4 节：0 只记录 / 1 轻 / 2 中 / 3 重。
+ * 2026-11-27 起只表示「内容多重」，不再直接决定通知——通知看 Impact 与 guard.policy。
+ */
 export type Severity = 0 | 1 | 2 | 3;
+
+/**
+ * 后果级（2026-11-27 用户拍板「命名用后果」，不按罪名）。
+ * 判定只回答「发生了什么」：由条款 + 强度算出（level.ts 的 impactOf），
+ * 要不要通知由 guard.policy 决定，两件事分开。
+ */
+export type Impact = 'none' | 'atmosphere' | 'harm' | 'groupRisk';
 
 /** 为什么送审。冷却只压 action，不压送审；预算才压一切（举报除外） */
 export type Channel = 'keyword' | 'link' | 'screen' | 'gated' | 'report' | 'sample';
@@ -85,7 +95,7 @@ export interface JudgeResult {
   /** 0..1 */
   confidence: number;
   reason: string;
-  /** 只信枚举值；模型给了非法值已归 OTHER，且 OTHER 不参与「当天第 2 次升 3」 */
+  /** 只信枚举值；模型给了非法值已归 OTHER，且 OTHER 不进当日条款计数 */
   rule: RuleId;
   /** 模型原始输出尾部，排障用 */
   raw?: string;
@@ -114,8 +124,8 @@ export interface Decision {
   degraded: boolean;
   /** 被冷却拦住、只记录没动作 */
   cooledDown: boolean;
-  /** 被「同条款当日第 2 次」次数规则升到 3 档（秒杀级判定为 false，据此区分真秒杀与次数升档） */
-  escalatedToThree: boolean;
+  /** 后果级：none / atmosphere 氛围 / harm 伤人 / groupRisk 炸群（按条款 + 强度算，见 level.ts） */
+  impact: Impact;
 }
 
 /** violations.jsonl 一行一条，判 0 级的也写 */
@@ -132,6 +142,11 @@ export interface ViolationRecord {
   rule: RuleId;
   extraRules: RuleId[];
   severity: Severity;
+  /**
+   * 后果级（2026-11-27）：只在强度 ≥ 1 时写；没有这个字段就是 none（无违规）。
+   * 老记录没有它，读的时候按缺省处理。
+   */
+  impact?: Impact;
   confidence: number;
   reason: string;
   keywords: string[];

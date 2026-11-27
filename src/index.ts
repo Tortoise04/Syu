@@ -7,7 +7,7 @@ import { StateStore } from './state.ts';
 import { RingBuffer } from './guard/rules.ts';
 import { Screener } from './guard/screen.ts';
 import { Judge } from './guard/judge.ts';
-import { noticeGate } from './guard/level.ts';
+import { IMPACT_TITLES, impactOf, shouldNotify } from './guard/level.ts';
 import { handleMessage, handleReport, notifyPasses, thresholdFor } from './guard/pipeline.ts';
 import { appendViolation } from './guard/record.ts';
 import { executeAction, notifyOwners, replyToOperator, RULE_TITLES } from './guard/action.ts';
@@ -149,13 +149,14 @@ const actionDeps: ActionDeps = {
   recipients: config.notify.recipients,
   groupRecipients: config.notify.groupRecipients,
   groupOwners: config.onebot.groupOwners,
+  policy: config.guard.policy,
   dataDir: config.dataDir,
 };
 
 /**
  * 配置热加载（2026-11-02 用户拍板「热重启」）：改 config.json / .env 不用停进程。
  * 能热更的：词表、阈值、条款封顶、抽检率、群规原文、链接白名单、接收人、动作开关、
- * 通知开关、采集与私聊收件箱、粗筛/终审参数、监听群名单、日志级别。
+ * 通知开关、后果级通知策略、采集与私聊收件箱、粗筛/终审参数、监听群名单、日志级别。
  * 必须重启进程的：ws 地址、token、dataDir（连接与落盘路径已经绑死在启动时）。
  */
 let reloading = false;
@@ -207,6 +208,7 @@ async function reloadConfig(reason: string): Promise<string> {
     actionDeps.recipients = next.notify.recipients;
     actionDeps.groupRecipients = next.notify.groupRecipients;
     actionDeps.groupOwners = next.onebot.groupOwners;
+    actionDeps.policy = next.guard.policy;
 
     screener = new Screener({
       baseUrl: next.screen.baseUrl,
@@ -377,16 +379,17 @@ async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> 
     }
   }
 
-  // 报警词（炸群/喊停）：判定完私聊通知主人 + 群主（2026-11-01 用户拍板）。
-  // 2026-11-18 用户拍板：只有秒杀级（REDLINE / R11 / R3 真 3 档）才通知；
-  // bhhs（R9）、辱骂（R4）、涉黄（R7）以及次数升到 3 档的一律不私聊，记录照写。
-  // 2026-11-25 用户拍板：报警词命中不再单独私聊，终审不是秒杀级就只记录——不是真的违规不通知。
+  // 通知钩子（2026-11-27 用户拍板，取代历次「秒杀级」口径）：
+  // 后果级为「炸群」且策略表配了即时通知才私聊；氛围、伤人一律只记录（level.ts 的 shouldNotify）。
+  // 判 0 档不再算炸群级——旧口径对红线 / R11 不看档位，「游戏语境，非开盒」这种 0 档记录也被报成秒杀。
+  // 2026-11-25 的决定不变：报警词命中本身不触发私聊，终审不是炸群级就只记录。
   // 只私聊、不进群；dryRun 时只打日志。
   const alarmHit = decision.hits.some((hit) => hit.kind === 'alarm');
-  const noticeWhy = noticeGate(decision) ? `判定到秒杀级（3 级·${RULE_TITLES[rec.rule]}）` : undefined;
-  if (alarmHit && noticeWhy === undefined) {
+  const instant = shouldNotify(decision, config.guard.policy);
+  const noticeWhy = instant ? `判定到炸群级（${RULE_TITLES[rec.rule]}）` : undefined;
+  if (alarmHit && !instant) {
     log.info(
-      `[action] 群${groupId} 消息${rec.messageId} 报警词命中但终审非秒杀级（${rec.rule} ${rec.severity} 档），只记录不通知`,
+      `[action] 群${groupId} 消息${rec.messageId} 报警词命中但后果级是「${IMPACT_TITLES[impactOf(decision)]}」（${rec.rule} ${rec.severity} 档），只记录不通知`,
     );
   }
   // 置信度门槛（2026-11-13 用户拍板）：通知与出手同一口径，低于档位门槛只记录、不私聊。
@@ -613,6 +616,10 @@ log.info(
   capEntries.length > 0
     ? `条款封顶：${capEntries.map(([rule, cap]) => `${rule} 封 ${cap} 档`).join('、')}（照常送云，只压档位）`
     : '条款封顶：未配置（所有条款按终审档位出手）',
+);
+const policy = config.guard.policy;
+log.info(
+  `通知策略：炸群=${policy.groupRisk.notify} 伤人=${policy.harm.notify} 氛围=${policy.atmosphere.notify}（只有即时那一级会私聊；强度 0 一律不通知）`,
 );
 const boundGroupCount = Object.keys(config.onebot.groupOwners).length;
 log.info(

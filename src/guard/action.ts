@@ -1,9 +1,10 @@
 import { log } from '../log.ts';
 import type { MessageSegment } from '../onebot/types.ts';
 import type { ActionsConfig } from '../config.ts';
+import type { PolicyConfig } from './level.ts';
 import type { Decision, RuleId } from './types.ts';
 import { appendSent, localIso } from './sent.ts';
-import { instantKill } from './level.ts';
+import { IMPACT_TITLES, impactOf, shouldNotify } from './level.ts';
 
 /**
  * M2b 动作链路：群内/私聊消息的唯一出口。
@@ -48,6 +49,11 @@ export interface ActionDeps {
   client: ActionClientPort;
   store: ActionStatePort;
   actions: ActionsConfig;
+  /**
+   * 后果级通知策略（guard.policy，2026-11-27）：炸群即时 / 伤人日报 / 氛围不通知。
+   * 不传用内置默认。只有配成「即时」的那一级才发证据私聊。
+   */
+  policy?: PolicyConfig;
   /** 接收人名单：名单里每个人都收 3 级证据私聊；空名单 = 不猜收件人 */
   ownerQqs?: number[];
   /** 旧单值字段：等价于 ownerQqs=[ownerQq]，仅为兼容既有调用点，新代码用 ownerQqs */
@@ -87,6 +93,8 @@ export interface BuildOptions {
   reporterId?: number;
   /** 证据私聊里的「时间」行用哪个时刻（传 deps 注入的时钟，保证测试可复现） */
   now?: Date;
+  /** 后果级通知策略：executeAction 从 deps.policy 传进来；直接调 buildActionMessages 时不传 = 内置默认 */
+  policy?: PolicyConfig;
 }
 
 export interface ActionReport {
@@ -118,7 +126,7 @@ export const RULE_TITLES: Record<RuleId, string> = {
 const PUBLIC_ALERT_TAIL = '，已记录；请当事人立刻停止，大家也请遵守群规。';
 /** 3 级私聊失败后的群内兜底：必须是实话 */
 const OWNER_FALLBACK_TEXT = '私聊通知失败，请查看日志';
-const OWNER_EVIDENCE_TITLE = '【群守卫·3 级证据】';
+const OWNER_EVIDENCE_TITLE = '【群守卫·炸群级证据】';
 /** 通知类私聊的标题（炸群报警词 / 条款 9 记录），与 3 级证据区分开 */
 const NOTIFY_TITLE = '【群守卫·通知】';
 
@@ -303,13 +311,13 @@ function actionFor(
     const alert = publicAlertText(decision.rule);
     const plan: ActionSend[] = [groupSend(groupId, [textSeg(alert)], alert)];
     const owners = ownerListOf(opts);
-    if (owners.length > 0 && instantKill(decision)) {
+    if (owners.length > 0 && shouldNotify(decision, opts.policy)) {
       const evidence = ownerEvidenceText(decision, target, groupId, opts.now);
       for (const owner of owners) plan.push(privateSend(owner, evidence));
     } else if (owners.length > 0) {
-      // 2026-11-18 用户拍板：非秒杀级升 3（辱骂/涉黄第 2 次等）不发 3 级证据私聊，只记录
+      // 2026-11-27：只有炸群级发证据私聊（延续 2026-11-18「非秒杀级不私聊」）；其余只记录
       log.info(
-        `[action] 群${groupId} 消息${target.messageId} 非秒杀级升 3（${decision.rule} 档${decision.severity}），不发 3 级证据私聊`,
+        `[action] 群${groupId} 消息${target.messageId} 后果级「${IMPACT_TITLES[impactOf(decision)]}」（${decision.rule} 档${decision.severity}），不发证据私聊`,
       );
     } else {
       // 配置层已经强制要求 OWNER_QQ，走到这里说明上层没传：只留群内警示，不猜收件人
@@ -435,8 +443,8 @@ export async function executeAction(
   const nowForBuild = clockOf(deps);
   const buildOpts: BuildOptions =
     reporterId === undefined
-      ? { ownerQqs: owners, now: nowForBuild }
-      : { ownerQqs: owners, reporterId, now: nowForBuild };
+      ? { ownerQqs: owners, now: nowForBuild, policy: deps.policy }
+      : { ownerQqs: owners, reporterId, now: nowForBuild, policy: deps.policy };
   const planned = buildActionMessages(decision, target, groupId, buildOpts);
   /**
    * 群内静默（2026-11-02 用户拍板）：groupSilent=true 时群内一条都不发，私聊全留。

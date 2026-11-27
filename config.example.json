@@ -77,6 +77,17 @@
     "caps": {
       "R9": 0
     },
+    "policy": {
+      "groupRisk": {
+        "notify": "instant"
+      },
+      "harm": {
+        "notify": "digest"
+      },
+      "atmosphere": {
+        "notify": "none"
+      }
+    },
     "silentSex": {
       "rules": [
         "R7",

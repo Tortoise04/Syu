@@ -5,6 +5,8 @@ import type { SampleRates } from './guard/sample.ts';
 import { isLearnedRule, readLearnedTieredSync } from './guard/learn.ts';
 import type { SilentSexConfig } from './guard/silentSex.ts';
 import { DEFAULT_SILENT_SEX, SILENT_SEX_GROUPS } from './guard/silentSex.ts';
+import type { NotifyMode, ResolvedPolicy } from './guard/level.ts';
+import { DEFAULT_POLICY } from './guard/level.ts';
 
 /** 关键词表里能配的条款号；R1/R2 是引导语不检测，R10 原词未定（本轮留空但不许省键） */
 export type KeywordRuleId = 'R3' | 'R4' | 'R5' | 'R6' | 'R7' | 'R8' | 'R9' | 'R10' | 'R11';
@@ -64,6 +66,11 @@ export type GuardConfig = {
      * 只压档位、不压送云——命中的照样进云端终审，只是结论封在 0 档、不出手。
      */
     caps: Record<string, number>;
+    /**
+     * 后果级通知策略（2026-11-27 用户拍板）：炸群即时 / 伤人日报 / 氛围不通知。
+     * 只决定「要不要私聊」，不决定群内动作（群内动作仍按强度走，受 groupSilent 压制）。
+     */
+    policy: ResolvedPolicy;
   /** 色情静默闸门（2026-11-02）：受管条款 + 极端词表 */
   silentSex: SilentSexConfig;
     /**
@@ -140,6 +147,7 @@ const GUARD_KEYS = [
   'linkWhitelist',
   'rulesText',
   'caps',
+  'policy',
   'whitelist',
   'exemptPhrases',
   'silentSex',
@@ -636,6 +644,7 @@ function defaultGuard(): GuardConfig['guard'] {
     linkWhitelist: [...DEFAULT_LINK_WHITELIST],
     rulesText: DEFAULT_RULES_TEXT,
     caps: {},
+    policy: defaultPolicy(),
     whitelist: [],
     exemptPhrases: [],
     silentSex: cloneSilentSex(DEFAULT_SILENT_SEX),
@@ -716,6 +725,60 @@ function parseSeverityCaps(src: unknown, problems: string[]): Record<string, num
   return caps;
 }
 
+/** guard.policy 的缺省值：每级单独拷一份，免得调用方改到内置默认 */
+function defaultPolicy(): ResolvedPolicy {
+  return {
+    groupRisk: { ...DEFAULT_POLICY.groupRisk },
+    harm: { ...DEFAULT_POLICY.harm },
+    atmosphere: { ...DEFAULT_POLICY.atmosphere },
+  };
+}
+
+const POLICY_LEVELS = ['groupRisk', 'harm', 'atmosphere'];
+const NOTIFY_MODES = ['instant', 'digest', 'none'];
+
+/**
+ * guard.policy（2026-11-27 用户拍板）：后果级 → 通知方式。
+ * 缺省整节 = 炸群即时、伤人日报、氛围不通知；只写了某几级时，其余沿用默认。
+ * digest 目前没有日报，运行时按「不通知」处理（level.ts 的 shouldNotify 只认 instant）。
+ * 写错了由 loadConfig 报出来：启动中止，热加载则保持旧配置。
+ */
+function parsePolicy(src: unknown, problems: string[]): ResolvedPolicy {
+  const out = defaultPolicy();
+  if (src === undefined) return out;
+  if (!isPlainObject(src)) {
+    problems.push(
+      'guard.policy 必须是对象，形如 { "groupRisk": { "notify": "instant" } }（键是后果级 groupRisk / harm / atmosphere）',
+    );
+    return out;
+  }
+  for (const [key, value] of Object.entries(src)) {
+    if (!POLICY_LEVELS.includes(key)) {
+      problems.push('guard.policy 的键「' + key + '」不是后果级（只认 ' + POLICY_LEVELS.join(' / ') + '）');
+      continue;
+    }
+    const level = key as keyof ResolvedPolicy;
+    if (!isPlainObject(value)) {
+      problems.push('guard.policy.' + key + ' 必须是对象，形如 { "notify": "instant" }');
+      continue;
+    }
+    const extra = Object.keys(value).filter((k) => k !== 'notify');
+    if (extra.length > 0) {
+      problems.push('guard.policy.' + key + ' 有未知键：' + extra.join(', ') + '（只认 notify）');
+    }
+    const mode = value['notify'];
+    if (mode === undefined) continue;
+    if (typeof mode !== 'string' || !NOTIFY_MODES.includes(mode)) {
+      problems.push(
+        'guard.policy.' + key + '.notify 只认 instant / digest / none，拿到：' + JSON.stringify(mode),
+      );
+      continue;
+    }
+    out[level] = { notify: mode as NotifyMode };
+  }
+  return out;
+}
+
 function defaultJudge(env: NodeJS.ProcessEnv): GuardConfig['judge'] {
   const judge: GuardConfig['judge'] = { ...DEFAULT_JUDGE };
   const keyRaw = (env.DEEPSEEK_API_KEY ?? '').trim();
@@ -744,6 +807,7 @@ function parseGuardSection(file: Record<string, unknown> | null, problems: strin
     linkWhitelist: parseWhitelist(obj.linkWhitelist, problems),
     rulesText: parseRulesText(obj.rulesText, problems),
     caps: parseSeverityCaps(obj.caps, problems),
+    policy: parsePolicy(obj.policy, problems),
     silentSex: parseSilentSex(obj.silentSex, problems),
     whitelist: parseQqList(obj.whitelist, 'guard.whitelist', [], problems),
     exemptPhrases: parsePhraseList(obj.exemptPhrases, 'guard.exemptPhrases', problems),
