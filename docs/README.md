@@ -40,7 +40,7 @@
 | `src/guard/screen.ts` | 粗筛 A+B 举证式提示词与证据闸门 |
 | `src/console/ui.html` | 控制台单页（内联 CSS/JS，无构建步骤） |
 | `src/console/napcat-console.bat` | NapCat 启动器（`chcp 65001` 防中文乱码） |
-| `scripts/*.mjs` | 测试脚本（词表、状态、判定、处置、粗筛、学词、判例检索）+ `replay-notify.mjs` 通知口径重放 + `restart-console.ps1`，每个自带断言与用途注释，是行为契约的第二份说明 |
+| `scripts/*.mjs` | 测试脚本（词表、状态、判定、处置、粗筛、学词、判例检索、判定库）+ `replay-notify.mjs` 通知口径重放 + `build-db.mjs` / `labels.mjs` 判定库与人工标签 + `restart-console.ps1`，每个自带断言与用途注释，是行为契约的第二份说明 |
 
 ## 四、怎么读
 
@@ -49,6 +49,7 @@
 - **想调阈值/词表**：`../README.md` 的[配置](../README.md#配置) + [`architecture.md`](architecture.md) 第 11 节（热加载，改完 1 秒生效）。
 - **想评估能不能上自己的群**：`../README.md` 的[已知边界](../README.md#已知边界) + [`architecture.md`](architecture.md) 第 15 节（设计取舍与代价）。
 - **想复盘某条判定**：`data/violations.jsonl` 里找那一行的 `channel`/`rule`/`confidence`/`reason`，抽样相关的看 `sampleRoll` 与 `sampleRate`，然后用 [`architecture.md`](architecture.md) 第 7 节的算法复算。
+- **想查一批历史判定**：先 `node scripts/build-db.mjs` 建库，`node scripts/labels.mjs stats` 看概况，或直接用 SQL 查 `decisions` / `effective_cases`（口径见 [`architecture.md`](architecture.md) 第 5 节）。
 
 ## 五、维护
 

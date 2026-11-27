@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e1014">
+<title>标注 · 后果级</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg:#0e1014; --card:#181c24; --line:#2a3040; --fg:#f2f5fb; --dim:#9aa4b8;
+    --c0:#6b7488; --c1:#f0c264; --c2:#f39455; --c3:#ff6b6b;
+  }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; padding:0; background:var(--bg); color:var(--fg); }
+  body {
+    font:17px/1.5 -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+    padding-bottom: calc(226px + env(safe-area-inset-bottom));
+  }
+  header, main, footer { max-width:560px; margin:0 auto; }
+
+  header {
+    position:sticky; top:0; z-index:9; background:rgba(14,16,20,.97);
+    backdrop-filter:blur(10px); border-bottom:1px solid var(--line);
+    padding:10px 14px 8px; padding-top: calc(10px + env(safe-area-inset-top));
+  }
+  .hrow { display:flex; align-items:baseline; gap:10px; }
+  .hrow b { font-size:17px; letter-spacing:.5px; }
+  .hrow #stat { margin-left:auto; font-size:15px; color:var(--fg); font-weight:700; }
+  .hrow #stat i { color:var(--dim); font-style:normal; font-weight:400; }
+  .progress { height:5px; background:#232a38; border-radius:99px; margin:8px 0 8px; overflow:hidden; }
+  #bar { height:100%; width:0; background:linear-gradient(90deg,#4c8dff,#7fb0ff); transition:width .2s; }
+  .tools { display:flex; gap:6px; }
+  .tools button {
+    flex:1; font:inherit; font-size:13.5px; padding:7px 4px; border-radius:8px;
+    color:#cfd6e6; background:#1f2533; border:1px solid var(--line);
+  }
+  .tools button:active { background:#2a3244; }
+
+  main { padding:14px 14px 8px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 16px 14px; }
+
+  .badges { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:12px; }
+  .badge { font-size:14px; padding:4px 10px; border-radius:999px; background:#232a38; color:#c7d0e2; }
+  .badge.model { font-weight:700; font-size:14px; }
+  .m0 { color:#aeb6c6; } .m1 { color:var(--c1); } .m2 { color:var(--c2); } .m3 { color:var(--c3); }
+  .badge.m0, .badge.m1, .badge.m2, .badge.m3 { background:#20263a; }
+
+  .quote {
+    font-size:27px; line-height:1.45; font-weight:650; letter-spacing:.2px;
+    white-space:pre-wrap; word-break:break-word; margin:4px 0 14px; color:#fff;
+  }
+  .quote .none { color:var(--dim); font-weight:400; font-size:20px; }
+
+  .facts { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:15px; color:var(--dim); }
+  .facts b { color:#dbe3f2; font-weight:600; }
+
+  .why { font-size:15px; line-height:1.55; color:#94a1b8; margin-top:12px; padding-top:10px; border-top:1px dashed var(--line); word-break:break-word; }
+
+  textarea {
+    width:100%; font:inherit; font-size:16px; color:var(--fg); background:#11151d;
+    border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-top:12px; min-height:46px; resize:vertical;
+  }
+  textarea::placeholder { color:#6c768c; }
+
+  .cardfoot { display:flex; gap:8px; margin-top:12px; }
+  .cardfoot button {
+    flex:1; font:inherit; font-size:14px; padding:10px; border-radius:10px;
+    color:#cfd6e6; background:#1f2533; border:1px solid var(--line);
+  }
+  #exportHint { font-size:13px; color:var(--dim); margin-top:8px; word-break:break-word; }
+
+  .empty { text-align:center; color:var(--dim); padding:48px 10px; font-size:17px; }
+
+  footer {
+    position:fixed; left:0; right:0; bottom:0; z-index:10;
+    background:rgba(14,16,20,.98); backdrop-filter:blur(10px);
+    border-top:1px solid var(--line);
+    padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+  }
+  .tiers { display:grid; grid-template-columns:1fr 1fr; gap:9px; }
+  .pickhint { font-size:13.5px; color:var(--dim); padding:0 2px 7px; }
+  .tiers button {
+    font:inherit; color:var(--fg); border-radius:14px; border:2px solid var(--line);
+    background:#1a1f2b; padding:10px 6px; display:flex; flex-direction:column; align-items:center; gap:1px;
+    min-height:76px; justify-content:center;
+  }
+  .tiers button:active { transform:scale(.98); }
+  .tiers b { font-size:26px; line-height:1.1; }
+  .tiers span { font-size:15px; font-weight:700; }
+  .tiers em { font-style:normal; font-size:12px; color:var(--dim); }
+  .tiers .k0 { border-color:#3c4456; } .tiers .k0 b { color:var(--c0); }
+  .tiers .k1 { border-color:#8a7440; background:#241f14; } .tiers .k1 b { color:var(--c1); }
+  .tiers .k2 { border-color:#8a5a34; background:#271e15; } .tiers .k2 b { color:var(--c2); }
+  .tiers .k3 { border-color:#8a3a3a; background:#281718; } .tiers .k3 b { color:var(--c3); }
+
+  #toast {
+    position:fixed; left:50%; bottom: calc(236px + env(safe-area-inset-bottom)); transform:translateX(-50%);
+    background:#2b3346; color:#fff; padding:7px 16px; border-radius:999px; font-size:14px;
+    opacity:0; transition:opacity .15s; pointer-events:none; z-index:20; white-space:nowrap;
+  }
+  #boot { padding:24px 18px; font-size:16px; line-height:1.7; color:#ffb4b4; }
+</style>
+</head>
+<body>
+<div id="boot">这个预览器不执行脚本。请把文件存到手机后，用 <b>Chrome / Edge / Safari</b> 打开；或让电脑开一个局域网网址，用浏览器访问。</div>
+<noscript><div style="padding:24px 18px;font-size:16px;line-height:1.7;color:#ffb4b4;">浏览器禁用了脚本，请换浏览器打开。</div></noscript>
+
+<header>
+  <div class="hrow"><b>标注 · 后果级</b><span id="stat">0 <i>/ 0</i></span></div>
+  <div class="progress"><div id="bar"></div></div>
+  <div class="tools">
+    <button id="prevBtn">← 上一条</button>
+    <button id="nextBtn">下一条 →</button>
+    <button id="jumpBtn">跳编号</button>
+    <button id="exportBtn">导出</button>
+  </div>
+</header>
+
+<main><div id="cardHost"></div></main>
+
+<footer>
+  <div class="pickhint">这条算哪一级？点下面的大按钮</div>
+  <div class="tiers">
+    <button data-tier="0" class="k0"><b>0</b><span>无违规</span><em>不该判，或判重了</em></button>
+    <button data-tier="1" class="k1"><b>1</b><span>氛围</span><em>不好听，但群不会出事</em></button>
+    <button data-tier="2" class="k2"><b>2</b><span>伤人</span><em>针对具体的人：辱骂、威胁、露骨</em></button>
+    <button data-tier="3" class="k3"><b>3</b><span>炸群</span><em>群会出事，要立刻知道</em></button>
+  </div>
+</footer>
+<div id="toast"></div>
+<script id="data" type="application/json">{"generatedAt":"","source":"","items":[]}</script>
+<script>
+(function () {
+  try {
+    var DATA = JSON.parse(document.getElementById('data').textContent);
+    var ITEMS = DATA.items;
+    var BATCH = DATA.source.replace(/[^0-9]/g, '').slice(-8) || 'v1';
+    var NL = String.fromCharCode(10);
+    // 2026-11-27：按钮从旧四档换成后果级（旧四档是哪四个见方案 §19）；data-tier 仍是 0–3，导出的「人工档位」不变
+    var TIER_NAME = ['无违规', '氛围', '伤人', '炸群'];
+    var KEY = 'syu-calib-' + BATCH;
+    var store = load();
+    var filter = 'todo';
+    var idx = 0;
+    var host = document.getElementById('cardHost');
+    var statEl = document.getElementById('stat');
+    var bar = document.getElementById('bar');
+    var toastEl = document.getElementById('toast');
+    document.getElementById('boot').style.display = 'none';
+
+    function load() {
+      try {
+        var raw = localStorage.getItem(KEY);
+        if (!raw) return {};
+        var o = JSON.parse(raw);
+        return (o && typeof o === 'object') ? o : {};
+      } catch (e) { return {}; }
+    }
+    function save() {
+      try { localStorage.setItem(KEY, JSON.stringify(store)); }
+      catch (e) { toast('本机存储不可用，进度可能丢'); }
+    }
+    function toast(msg) {
+      toastEl.textContent = msg;
+      toastEl.style.opacity = '1';
+      clearTimeout(toast._t);
+      toast._t = setTimeout(function () { toastEl.style.opacity = '0'; }, 1100);
+    }
+    function labeled() { return Object.keys(store).length; }
+    function view() {
+      if (filter === 'all') return ITEMS;
+      if (filter === 'done') return ITEMS.filter(function (it) { return store[it.id]; });
+      return ITEMS.filter(function (it) { return !store[it.id]; });
+    }
+    function esc(s) {
+      return String(s == null ? '' : s).split('&').join('&amp;').split('<').join('&lt;')
+        .split('>').join('&gt;').split('"').join('&quot;');
+    }
+    function render() {
+      var list = view();
+      var done = labeled();
+      statEl.innerHTML = done + ' <i>/ ' + ITEMS.length + '</i>';
+      bar.style.width = (ITEMS.length ? done / ITEMS.length * 100 : 0) + '%';
+      if (!list.length) {
+        host.innerHTML = '<div class="empty">' + (filter === 'todo' ? '全部标完了 🎉 点「导出」把结果发回电脑' : '这里是空的') + '</div>';
+        return;
+      }
+      if (idx >= list.length) idx = list.length - 1;
+      if (idx < 0) idx = 0;
+      var it = list[idx];
+      var rec = store[it.id];
+      var quote = it.x && it.x !== '[image]' ? esc(it.x) : '<span class="none">（图片 / 无文本：看图片内容自己判）</span>';
+      host.innerHTML =
+        '<div class="card">' +
+          '<div class="badges">' +
+            '<span class="badge model m' + it.t + '">模型：' + it.t + ' 档' + (it.imp ? ' · ' + esc(it.imp) : '') + '</span>' +
+            '<span class="badge">' + esc(it.rule) + ' · ' + esc(it.c) + '</span>' +
+            '<span class="badge">#' + it.id + '</span>' +
+            '<span class="badge">' + (it.sent === 'Y' ? '已送云' : '未送云') + '</span>' +
+          '</div>' +
+          '<div class="quote">' + quote + '</div>' +
+          '<div class="facts">' +
+            '<span>' + esc(it.nick) + '（' + esc(it.qq) + '）</span>' +
+            '<span>群 ' + esc(it.g) + '</span>' +
+            '<span>' + esc(it.ts.slice(0, 16).replace('T', ' ')) + '</span>' +
+          '</div>' +
+          (it.why ? '<div class="why">模型理由：' + esc(it.why) + '</div>' : '') +
+          (rec ? '<div class="why">你已标：<b class="m' + rec.tier + '">' + TIER_NAME[rec.tier] + '</b>' + (rec.note ? ' · ' + esc(rec.note) : '') + '</div>' : '') +
+          '<textarea id="note" rows="1" placeholder="备注（可选）：为什么判错 / 应该算哪一级">' + (rec && rec.note ? esc(rec.note) : '') + '</textarea>' +
+          '<div class="cardfoot">' +
+            '<button id="copyBtn">复制结果</button>' +
+            '<button id="clearBtn">清空标注</button>' +
+          '</div>' +
+          '<div id="exportHint"></div>' +
+        '</div>';
+      document.getElementById('copyBtn').addEventListener('click', copyAll);
+      document.getElementById('clearBtn').addEventListener('click', function () {
+        if (!window.confirm('清空这台设备上的全部标注？不可恢复。')) return;
+        store = {}; save(); idx = 0; render(); toast('已清空');
+      });
+      window.scrollTo(0, 0);
+    }
+    function mark(tier) {
+      var list = view();
+      if (!list.length) return;
+      var it = list[idx];
+      var noteEl = document.getElementById('note');
+      store[it.id] = { tier: tier, note: noteEl ? noteEl.value.trim() : '', at: new Date().toISOString() };
+      save();
+      toast('#' + it.id + ' → ' + TIER_NAME[tier]);
+      if (filter === 'todo') { render(); } else { idx++; render(); }
+    }
+    function step(d) {
+      var list = view();
+      if (!list.length) return;
+      idx = Math.min(Math.max(idx + d, 0), list.length - 1);
+      render();
+    }
+    document.querySelectorAll('.tiers button').forEach(function (b) {
+      b.addEventListener('click', function () { mark(Number(b.dataset.tier)); });
+    });
+    document.getElementById('prevBtn').addEventListener('click', function () { step(-1); });
+    document.getElementById('nextBtn').addEventListener('click', function () { step(1); });
+    document.getElementById('jumpBtn').addEventListener('click', function () {
+      var v = prompt('跳到编号（1–' + ITEMS.length + '）');
+      if (v == null) return;
+      var n = parseInt(v, 10);
+      if (isNaN(n)) return;
+      filter = 'all';
+      var pos = ITEMS.findIndex(function (it) { return it.id === n; });
+      idx = pos < 0 ? 0 : pos;
+      render();
+    });
+
+    function resultsCsv() {
+      var lines = ['编号,现判档位,时间,群号,QQ,昵称,消息ID,原话,条款,置信度,人工档位,人工备注'];
+      ITEMS.forEach(function (it) {
+        var rec = store[it.id];
+        var cells = [it.id, it.t, it.ts, it.g, it.qq, it.nick, it.mid, it.x, it.rule, it.c,
+          rec ? rec.tier : '', rec ? rec.note : ''];
+        lines.push(cells.map(function (c) {
+          var s = String(c == null ? '' : c);
+          var need = s.indexOf('"') >= 0 || s.indexOf(',') >= 0 || s.indexOf(NL) >= 0;
+          return need ? '"' + s.split('"').join('""') + '"' : s;
+        }).join(','));
+      });
+      return lines.join(NL) + NL;
+    }
+    function download(name, text) {
+      try {
+        var blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        toast('已生成下载');
+      } catch (e) {
+        document.getElementById('exportHint').textContent = '这个浏览器不支持下载，请点「复制结果」再粘到电脑上。';
+      }
+    }
+    function copyAll() {
+      var text = resultsCsv();
+      var hint = document.getElementById('exportHint');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { toast('已复制全部结果'); })
+          .catch(function () { showRaw(text); });
+      } else { showRaw(text); }
+    }
+    function showRaw(text) {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.rows = 8; ta.style.marginTop = '10px';
+      document.querySelector('.card').appendChild(ta);
+      ta.setSelectionRange(0, text.length);
+      ta.style.height = '160px';
+      hintMsg('复制失败，已选中文本，请手动复制');
+    }
+    function hintMsg(msg) {
+      var h = document.getElementById('exportHint');
+      if (h) h.textContent = msg;
+    }
+    document.getElementById('exportBtn').addEventListener('click', function () {
+      var done = labeled();
+      if (!done) { toast('还没有标注'); return; }
+      hintMsg('已标 ' + done + ' 条，未标的行留空。');
+      download('标注结果-' + new Date().toISOString().slice(0, 10) + '.csv', resultsCsv());
+    });
+
+    render();
+  } catch (err) {
+    var boot = document.getElementById('boot');
+    if (boot) {
+      boot.textContent = '页面脚本出错：' + String((err && err.message) || err);
+    }
+  }
+})();
+</script>
+</body>
+</html>

@@ -97,6 +97,7 @@ pipeline.handleMessage()
 | 落盘 | `guard/record.ts` `guard/sent.ts` `collect.ts` `inbox.ts` | 违规记录 / 发出内容 / 原始流 / 私聊收件 | 各自 append |
 | 协议 | `onebot/client.ts` | 通用 `call<T>`、重连、去重、合并转发 | `OneBotClient` |
 | 管理 | `console/*` | HTTP 服务、进程启停、`.env` 读写、看守、二维码归档、单页 UI | 回环 + `x-syu-console` 头 |
+| 数据 | `decisions.ts` | 判定库（SQLite）：有结论的判定、人工标签、生效判例视图；离线导入，运行时不用 | `openDecisionDb()` / `importViolationRecords()` / `dbStats()` |
 
 依赖方向单向，没有循环：
 
@@ -104,9 +105,10 @@ pipeline.handleMessage()
 index ─→ config, state, onebot, guard/pipeline, collect, inbox, console?（否）
 guard/pipeline ─→ rules, screen, judge, action, level, sample, record, sent, learn, silentSex, types
 console/server ─→ state(只读 snapshot), config, procs, envFile, watchdog, qrArchive
+scripts/build-db.mjs、labels.mjs ─→ decisions ─→ guard/level（impactOf）、types   ← 运行时没人 import decisions
 ```
 
-`console` 不 import 任何 `guard` 模块——管理面看不到判定实现，只能读状态文件与日志。这条边界是刻意的：控制台改不了一条判定的结果。
+`console` 不 import 任何 `guard` 模块——管理面看不到判定实现，只能读状态文件与日志。这条边界是刻意的：控制台改不了一条判定的结果。另一条反向的边界：`decisions.ts`（判定库）只被离线脚本 import，运行时的任何模块都不依赖它——第一版刻意不让库进热路径。
 
 ## 5. 数据契约
 
@@ -137,6 +139,16 @@ reason keywords action cooledDown degraded [sampled sampleRoll sampleRate]
 方括号里是可选的证据字段：抽样三联（`sampled`/`sampleRoll`/`sampleRate`）让任何人都能用 `sample.ts` 的算法离线复算"这条该不该送云"；`hintRule`/`screenScore`/`screenEvidence`/`screenReason` 记录粗筛当时说了什么，用于之后调提示词；`span` 是举报通道拿到的原话片段。`impact` 是后果级，只在强度 ≥ 1 时写（2026-11-27），老记录没有它。
 
 `sent.jsonl` 单独一份：记录实际发出去的文案。判定记录回答"为什么这么判"，`sent.jsonl` 回答"机器人到底在群里说了什么"——群主投诉的时候要先能看后者。
+
+判定库 `data/db/guard.db`（SQLite，2026-11-27）是第四份，由 `node scripts/build-db.mjs` 离线导入，运行时不读写：
+
+| 对象 | 内容 |
+|---|---|
+| `decisions` | 只收"有结论"的判定：没降级、置信度 > 0，且要么抽中送云（`sampled = true`），要么是词表直送 / 链接 / 举报通道。主键 `(group_id, message_id)`，幂等导入 |
+| `labels` | 人工结论（none / atmosphere / harm / groupRisk）+ 备注 + 来源，同一主键以最后一次为准 |
+| `effective_cases`（视图） | 人工结论优先于模型的；`kind` = 无违规为 neg、其余为 pos |
+
+`impact` 在导入时回填（记录里已有就用记录里的，否则按 `impactOf(rule, severity)`）。实测 17.1 万行里进库 9,730 行，其余是"本地只记录"，留在 `violations.jsonl`。
 
 ## 6. 状态与预算语义
 
@@ -250,6 +262,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `data/sent.jsonl` | 机器人到底说了什么（原文） |
 | `data/console/bot.log` / `napcat.log` | 进程层发生了什么（启动参数、降级、重连、错误） |
 | `data/<YYYYMMDD>.jsonl`（`collect`） | 原始事件长什么样（含原文与群号，仅服务器本地） |
+| `data/db/guard.db` | 历史上有结论的判定查得动：按条款 / 强度 / 后果级 / 人筛选；人工结论在 `labels`，`effective_cases` 是两者合一 |
 
 启动日志一次性打全当前姿态：dryRun 开关、守卫群数、抽样率、采集开关、`#test` 运维名单、收件箱、条款封顶、通知策略、按群定向接收人、热加载状态。出问题先看这一屏。
 
@@ -267,6 +280,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `scripts/test-screen-gate.mjs` | 证据闸门（空证据降 `clean`） | 8 条断言全过 |
 | `scripts/test-learn.mjs` | 学词挡板、重复、并入 `gated` | 4 过 1 失败（见下） |
 | `scripts/replay-notify.mjs` | 用历史记录重放，对比改造前后两套通知口径（只读，不写文件） | 退出码 0 = 新口径没有多出通知、判 0 档通知为 0 |
+| `scripts/test-db.mjs` | 导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 | 11 条全过 |
 
 已知失败（唯一一条）：`test-learn` 第 3 项"当日上限"。夹具把 20 条审计行的时间戳写成固定值 `2026-11-02T09:40:00+08:00`（脚本第 31 行 `TS`），而 `recordLearned()` 只统计 `localDate(now)` 当天的审计行（`learn.ts` 第 153/192 行），跨天后当天计数为 0，于是"应该被上限拦住"的那次收词仍然成功，断言失败。这是夹具与时间耦合，不是学词逻辑缺陷。修法：夹具时间戳改用当天，或断言传 `now` 覆盖。
 
@@ -303,3 +317,4 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 - **加条款**：`RuleId` 加枚举 → `action.RULE_TITLES` 加人话 → `rulesText` 加原文 → 词表加词 → 测试补断言。
 - **加处置档**：`Severity` 与 `actionOf()` 一起改，注意 `caps` 与 `impactOf()` 的边界要跟着复核。
 - **调通知口径**：改 `config.json` 的 `guard.policy`（热加载生效）；要改后果级的归类规则则改 `level.ts` 的 `impactOf()`，并重跑 `replay-notify.mjs` 看通知集合变了多少。
+- **接判例索引**：`data/db/guard.db` 的 `effective_cases` 视图就是判例来源（人工结论优先于模型的），判例索引改读它即可，不用再从 `violations.jsonl` 里筛。

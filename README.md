@@ -68,6 +68,7 @@ src/
   state.ts            284  当日状态：双预算、冷却、按条款计数、零点换日、串行落盘
   collect.ts          113  原始事件落盘（默认关闭，仅服务器本地）
   inbox.ts            127  主人私聊收件箱（只收原文，不判定）
+  decisions.ts        553  判定库（SQLite）：建表、导入条件、人工标签、统计；只被离线脚本用，运行时不 import
   log.ts               57  日志
   guard/
     types.ts          178  全部纯类型：RuleId / Severity / Impact / Channel / ScreenResult / JudgeResult / Decision / ViolationRecord
@@ -96,7 +97,7 @@ src/
     napcat-console.bat    17  NapCat 启动器（chcp 65001）
 ```
 
-依赖方向单向：`index` → `guard` / `onebot` / `state` → `types`。`guard` 内部除了 `pipeline` 调 `rules`/`screen`/`judge`/`action`，其余模块互不依赖；`console` 只读 `state`/`config`，不碰 `guard` 的判定逻辑。
+依赖方向单向：`index` → `guard` / `onebot` / `state` → `types`。`guard` 内部除了 `pipeline` 调 `rules`/`screen`/`judge`/`action`，其余模块互不依赖；`console` 只读 `state`/`config`，不碰 `guard` 的判定逻辑。`decisions.ts` 只被离线脚本（建库、人工标签）import，运行时没有任何模块依赖它。
 
 ## 数据与落盘
 
@@ -105,6 +106,7 @@ src/
 | `data/state.json` | 当日预算、冷却、按条款计数、粗筛降级标记 | 否 |
 | `data/violations.jsonl` | 每条判定一行（含原文 ≤200 字、档位、置信度、理由、命中词、动作） | 否 |
 | `data/sent.jsonl` | 实际发出的内容（便于核对机器人说了什么） | 否 |
+| `data/db/guard.db` | 判定库（SQLite）：有结论的判定 + 人工标签 + 生效判例视图；`node scripts/build-db.mjs` 离线导入，运行时不读写 | 否 |
 | `data/learned-keywords.json` / `.jsonl` | 学到的词与审计流水 | 否 |
 | `data/console/bot.log`、`data/napcat.log` | 运行日志 | 否 |
 | `data/<YYYYMMDD>.jsonl` | 原始事件流（`collect.enabled=true` 时） | 否 |
@@ -161,6 +163,9 @@ npm run console                         # 另一个终端：控制台 http://127
 | `node scripts/test-cases.mjs` | 判例检索自测（自命中、变体查询、空查询），只读 `data/case-index` |
 | `node scripts/test-case-inject.mjs` | 判例段注入自测（用假端点看 prompt 里有没有判例段） |
 | `node scripts/replay-notify.mjs` | 只读重放历史记录，对比改造前后两套通知口径（`--days=14`），不写文件 |
+| `node scripts/build-db.mjs` | 建判定库：把有结论的判定幂等导入 `data/db/guard.db`，导完抽样与源文件逐字段核对（`--verify=50`） |
+| `node scripts/labels.mjs` | 人工标签：`stats` / `set <群号> <消息ID> <结论> [备注]` / `import-csv <csv>` / `list` |
+| `node scripts/test-db.mjs` | 判定库：导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 |
 
 本机实测（2026-11-27，Node v24.20.0）：
 
@@ -175,6 +180,7 @@ npm run console                         # 另一个终端：控制台 http://127
 | `test-learn` | 4 条通过、1 条失败（第 3 项"当日上限"，断言用硬编码日期，跨天后失效——夹具问题，不是学词逻辑问题，见[已知边界](#已知边界)） |
 | `test-cases` | 全过，7 项 |
 | `test-case-inject` | 全过，3 项 |
+| `test-db` | 全部通过，11 条 |
 
 ## 文档索引
 
