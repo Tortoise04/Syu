@@ -52,6 +52,17 @@ const DEFAULT_TOP_K = 3;
 const DEFAULT_MIN_RATIO = 0.35;
 
 /** 读索引。文件缺失或损坏返回 null —— 调用方据此退化为「没有参照」，绝不抛错拖垮判定链路。 */
+/**
+ * 判例索引目录：环境变量 SYU_CASE_INDEX 优先，未设置时是 `<dataDir>/case-index`。
+ *
+ * 为什么要能覆盖：索引里的 cases.jsonl 含违规原话，不能留在同步盘上
+ * （方案 §18：含原文的件走 D 盘本地，不进共享目录）。dataDir 本身照旧。
+ */
+export function resolveCaseIndexDir(dataDir: string, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = (env.SYU_CASE_INDEX ?? '').trim();
+  return fromEnv === '' ? path.join(dataDir, 'case-index') : path.resolve(fromEnv);
+}
+
 export function loadCaseIndex(dir: string): CaseIndex | null {
   const indexPath = path.join(dir, 'bm25.json');
   const casesPath = path.join(dir, 'cases.jsonl');

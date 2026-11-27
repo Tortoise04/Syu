@@ -193,6 +193,18 @@ function rowImpact(rec: Partial<ViolationRecord>, severity: number): string | nu
 }
 
 /**
+ * 库文件默认位置：环境变量 `SYU_DB` 优先（`.env` 里的也算，脚本启动时先 `process.loadEnvFile`），
+ * 否则 `<root>/data/db/guard.db`。
+ *
+ * 为什么允许挪走：`data/` 是 Syncthing 双向同步目录，库文件正在写的时候被对面拷走，
+ * 副本可能是半截的。含违规原文的库按 AGENTS.md §3 应落 D 盘本地。
+ */
+export function resolveDbPath(root: string, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = (env.SYU_DB ?? '').trim();
+  return path.resolve(root, fromEnv === '' ? path.join('data', 'db', 'guard.db') : fromEnv);
+}
+
+/**
  * 打开（必要时新建）判定库并建好表。`:memory:` 也行（测试用）。
  *
  * 日志模式固定为 DELETE、不用 WAL：WAL 会带出 -wal / -shm 两个旁文件，库被拷走时就可能缺数据；

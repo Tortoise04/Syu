@@ -13,7 +13,8 @@
 // 人工结论的用途（方案 §18、§19）：判例以它为准，覆盖模型的结论。库里没有这条判定时结论也会存下，
 // 但不进生效判例（会提示「库里没有这条判定」）。
 //
-// 默认库 data/db/guard.db，--db=<路径> 可改。export-batch 只读库；其余命令只写 labels 表，不动 decisions。
+// 默认库取环境变量 SYU_DB（.env 里可写），未设置时落到 <仓库>/data/db/guard.db；--db=<路径> 可覆盖。
+// export-batch 只读库；其余命令只写 labels 表，不动 decisions。
 // 批次 CSV 含违规原文，默认落在 data/labels/（不进 git）。
 import path from 'node:path';
 import fs from 'node:fs';
@@ -26,14 +27,21 @@ import {
   listLabels,
   pickLabelBatch,
   toCsvRow,
+  resolveDbPath,
   DEFAULT_BATCH_SIZE,
 } from '../src/decisions.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // 没有 .env：只用进程环境变量
+}
 const argv = process.argv.slice(2);
 const flag = (name) => argv.find((a) => a.startsWith('--' + name + '='));
 const dbArg = flag('db');
-const DB = path.resolve(ROOT, dbArg === undefined ? 'data/db/guard.db' : dbArg.slice(5));
+const DB = dbArg === undefined ? resolveDbPath(ROOT) : path.resolve(ROOT, dbArg.slice(5));
 const limitArg = flag('limit');
 const LIMIT = limitArg === undefined ? 20 : Number(limitArg.slice(8)) || 20;
 const positional = argv.filter((a) => !a.startsWith('--'));

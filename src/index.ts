@@ -7,6 +7,7 @@ import { StateStore } from './state.ts';
 import { RingBuffer } from './guard/rules.ts';
 import { Screener } from './guard/screen.ts';
 import { Judge } from './guard/judge.ts';
+import { resolveCaseIndexDir } from './guard/cases.ts';
 import { IMPACT_TITLES, impactOf, shouldNotify } from './guard/level.ts';
 import { handleMessage, handleReport, notifyPasses, thresholdFor } from './guard/pipeline.ts';
 import { appendViolation } from './guard/record.ts';
@@ -69,7 +70,7 @@ let judge = new Judge({
   model: config.judge.model,
   maxTokens: config.judge.maxTokens,
   timeoutMs: config.judge.timeoutMs,
-  caseIndexDir: path.join(config.dataDir, 'case-index'),
+  caseIndexDir: resolveCaseIndexDir(config.dataDir),
 });
 
 const deps: PipelineDeps = {
@@ -223,7 +224,7 @@ async function reloadConfig(reason: string): Promise<string> {
       model: next.judge.model,
       maxTokens: next.judge.maxTokens,
       timeoutMs: next.judge.timeoutMs,
-      caseIndexDir: path.join(next.dataDir, 'case-index'),
+      caseIndexDir: resolveCaseIndexDir(next.dataDir),
     });
     deps.screener = screener;
     deps.judge = judge;

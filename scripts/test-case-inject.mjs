@@ -4,9 +4,16 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import path from 'node:path';
 import { Judge } from '../src/guard/judge.ts';
+import { resolveCaseIndexDir } from '../src/guard/cases.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 const DATA = path.join(ROOT, 'data');
+
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // 没有 .env：只用进程环境变量
+}
 
 /** 起一个只回一条合法结论的假端点，把收到的 request body 存下来 */
 async function withStub(fn) {
@@ -90,7 +97,7 @@ await withStub(async (port, getBody) => {
     model: 'stub',
     maxTokens: 256,
     timeoutMs: 5000,
-    caseIndexDir: path.join(DATA, 'case-index'),
+    caseIndexDir: resolveCaseIndexDir(DATA),
   });
 
   for (const probe of probes) {

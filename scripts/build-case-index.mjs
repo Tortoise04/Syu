@@ -1,84 +1,111 @@
-// 建判例索引：node scripts/build-case-index.mjs
-// 读 data/violations.jsonl（只读，一个字节都不改），筛出「真的被判过」的记录，
-// 归一化 → 分词 → 去重 → 落 data/case-index/{cases.jsonl,bm25.json}。
+// 建判例索引：node scripts/build-case-index.mjs [--db=<库>] [--out=<目录>]
 //
-// 为什么只收「被判过」的：检索出来的判例是给终审当参照的。把一条从没被判定过的
-// 消息塞进参照里，等于拿没结论的东西当结论——判例会自己污染自己。
+// 源从 data/violations.jsonl 换成了判定库的 effective_cases 视图（2026-11-27，方案 §19）：
+//   - 有人工结论就用人工的，没有才用模型的 —— 标注回流后重建索引即生效，不用改代码；
+//   - 「判过没违规」不再靠 channel 白名单猜：视图里 kind 直接由 impact 算出来，
+//     screen 通道的负例也进来了（旧脚本漏了 7800 多条）。
 //
-// 退出码 0 = 建成；1 = 源文件缺失或没有可用记录。
+// 库路径默认 SYU_DB（.env 可写），索引目录默认 SYU_CASE_INDEX，两者都可被参数覆盖。
+// 只读库、只写索引目录，一个字节不改源数据。
+//
+// 退出码 0 = 建成；1 = 库缺失或没有可用记录。
 import fs from 'node:fs';
 import path from 'node:path';
+import { openDecisionDb, resolveDbPath } from '../src/decisions.ts';
+import { resolveCaseIndexDir } from '../src/guard/cases.ts';
 import { tokenizeCase, normalizeCaseText } from '../src/guard/caseTokens.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
-const SRC = path.join(ROOT, 'data', 'violations.jsonl');
-const OUT_DIR = path.join(ROOT, 'data', 'case-index');
 
-/** 这些通道意味着「最终判定过」，severity=0 也带着结论（放过/只记录）。 */
-const JUDGED_CHANNELS = new Set(['keyword', 'gated', 'link', 'report', 'sample']);
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // 没有 .env：只用进程环境变量
+}
 
-if (!fs.existsSync(SRC)) {
-  console.error(`缺源文件：${SRC}`);
+function arg(name) {
+  const hit = process.argv.slice(2).find((a) => a.startsWith('--' + name + '='));
+  return hit === undefined ? undefined : hit.slice(name.length + 3);
+}
+
+const DB = arg('db') === undefined ? resolveDbPath(ROOT) : path.resolve(ROOT, arg('db'));
+const OUT_DIR = arg('out') === undefined ? resolveCaseIndexDir(path.join(ROOT, 'data')) : path.resolve(ROOT, arg('out'));
+
+if (!fs.existsSync(DB)) {
+  console.error(`缺判定库：${DB}（先跑 node scripts/build-db.mjs）`);
   process.exit(1);
 }
 
 const t0 = Date.now();
-const raw = fs.readFileSync(SRC, 'utf8');
-const lines = raw.split('\n');
-console.log(`读入 ${lines.length} 行 / ${(raw.length / 1024 / 1024).toFixed(1)} MB`);
+const db = openDecisionDb(DB);
+const rows = db
+  .prepare(
+    `SELECT group_id, message_id, ts, channel, text, rule, severity, confidence, impact, kind, impact_source
+       FROM effective_cases ORDER BY ts ASC, message_id ASC`,
+  )
+  .all();
+console.log(`读库 ${DB}：${rows.length} 条生效判例`);
 
-/** text 是每条记录的判定依据，同一条被反复判过只留一条，但要记住它出现过几次。 */
+/**
+ * 一条判例的档位口径（方案 §19）：
+ *   - 负例一律 0 —— 判例块会把它读成「这一类最终没有被判违规」，写几档都不该被读出来；
+ *   - 正例至少 1 —— 免得人工标了后果级、模型却给了 0 档时，prompt 里出现「R3 · 0 级」。
+ * 模型原始档位另存 modelSeverity，只用于回溯，不进 prompt。
+ */
+function caseSeverity(kind, rawSeverity) {
+  if (kind === 'neg') return 0;
+  return Math.max(1, rawSeverity);
+}
+
+/** 同一句话被反复判过只留一条，但要记住它出现过几次；回溯字段取最早那次。 */
 const seen = new Map();
-let pos = 0;
-let neg = 0;
+let rawPos = 0;
+let rawNeg = 0;
 let skipped = 0;
-let parseFail = 0;
+let correctedNeg = 0;
+let correctedPos = 0;
 
-for (const line of lines) {
-  if (!line) continue;
-  let o;
-  try {
-    o = JSON.parse(line);
-  } catch {
-    parseFail += 1;
-    continue;
-  }
-
-  const text = normalizeCaseText(String(o.text ?? ''));
+for (const r of rows) {
+  const text = normalizeCaseText(String(r.text ?? ''));
   if (!text || text.length < 2) {
     skipped += 1;
     continue;
   }
 
-  const severity = Number(o.severity ?? 0);
-  const isPos = severity > 0;
-  const isNeg = !isPos && JUDGED_CHANNELS.has(String(o.channel));
-  if (!isPos && !isNeg) {
-    skipped += 1;
-    continue;
-  }
+  const kind = r.kind === 'pos' ? 'pos' : 'neg';
+  const rawSeverity = Number(r.severity ?? 0);
+  const severity = caseSeverity(kind, rawSeverity);
+  const confidence = Number(r.confidence ?? 0);
 
-  if (isPos) pos += 1;
-  else neg += 1;
+  if (kind === 'pos') rawPos += 1;
+  else rawNeg += 1;
+  if (kind === 'neg' && rawSeverity !== 0) correctedNeg += 1;
+  if (kind === 'pos' && severity !== rawSeverity) correctedPos += 1;
 
-  const key = `${isPos ? 'P' : 'N'}:${text}`;
+  const key = `${kind === 'pos' ? 'P' : 'N'}:${text}`;
   const hit = seen.get(key);
   if (hit) {
     hit.hitCount += 1;
     // 同一句多次判过：保留最高的严重度与置信度，别让后来的低判覆盖掉真结论
     if (severity > hit.severity) hit.severity = severity;
-    if (Number(o.confidence ?? 0) > hit.confidence) hit.confidence = Number(o.confidence ?? 0);
+    if (rawSeverity > hit.modelSeverity) hit.modelSeverity = rawSeverity;
+    if (confidence > hit.confidence) hit.confidence = confidence;
     continue;
   }
 
   seen.set(key, {
     text,
-    kind: isPos ? 'pos' : 'neg',
-    rule: String(o.rule ?? 'OTHER'),
+    kind,
+    rule: String(r.rule ?? 'OTHER'),
     severity,
-    confidence: Number(o.confidence ?? 0),
-    channel: String(o.channel ?? ''),
-    sampleRoll: typeof o.sampleRoll === 'number' ? o.sampleRoll : null,
+    modelSeverity: rawSeverity,
+    confidence,
+    channel: String(r.channel ?? ''),
+    impact: String(r.impact ?? 'none'),
+    impactSource: String(r.impact_source ?? 'model'),
+    groupId: Number(r.group_id ?? 0),
+    messageId: Number(r.message_id ?? 0),
+    ts: String(r.ts ?? ''),
     hitCount: 1,
   });
 }
@@ -125,8 +152,14 @@ const casesBody = withTokens
       kind: d.kind,
       rule: d.rule,
       severity: d.severity,
+      modelSeverity: d.modelSeverity,
       confidence: d.confidence,
       channel: d.channel,
+      impact: d.impact,
+      impactSource: d.impactSource,
+      groupId: d.groupId,
+      messageId: d.messageId,
+      ts: d.ts,
       hitCount: d.hitCount,
       len: docLen[d.idx],
     }),
@@ -137,7 +170,7 @@ fs.writeFileSync(casesPath, `${casesBody}\n`, 'utf8');
 const index = {
   meta: {
     builtAt: new Date().toISOString(),
-    source: 'data/violations.jsonl',
+    source: 'guard.db/effective_cases',
     docs: withTokens.length,
     avgdl: Number(avgdl.toFixed(2)),
     k1: 1.5,
@@ -159,11 +192,14 @@ fs.writeFileSync(indexPath, JSON.stringify(index), 'utf8');
 
 // ---------- 统计 ----------
 const kb = (p) => (fs.statSync(p).size / 1024).toFixed(1);
+const human = withTokens.filter((d) => d.impactSource === 'human').length;
 console.log('');
-console.log(`正例 ${pos} → 去重后 ${docs.filter((d) => d.kind === 'pos').length}`);
-console.log(`负例 ${neg} → 去重后 ${docs.filter((d) => d.kind === 'neg').length}`);
-console.log(`丢弃（无文本/无判定）${skipped}；解析失败 ${parseFail}；分词为空 ${noTokens}`);
+console.log(`正例 ${rawPos} → 去重后 ${docs.filter((d) => d.kind === 'pos').length}`);
+console.log(`负例 ${rawNeg} → 去重后 ${docs.filter((d) => d.kind === 'neg').length}`);
+console.log(`丢弃（无文本）${skipped}；分词为空 ${noTokens}`);
+console.log(`档位校正：负例归 0 ${correctedNeg} 条、正例抬到 ≥1 ${correctedPos} 条（原始值留在 modelSeverity）`);
+console.log(`人工结论作准 ${human} 条（其余按模型结论）`);
 console.log(`入库 ${withTokens.length} 条，平均长度 ${avgdl.toFixed(1)} token，词表 ${postings.size}`);
 console.log(`长尾：只出现 1 条的 token 占 ${((df1 / postings.size) * 100).toFixed(1)}%`);
-console.log(`落盘 cases.jsonl ${kb(casesPath)} KB / bm25.json ${kb(indexPath)} KB`);
+console.log(`落盘 ${OUT_DIR}：cases.jsonl ${kb(casesPath)} KB / bm25.json ${kb(indexPath)} KB`);
 console.log(`耗时 ${((Date.now() - t0) / 1000).toFixed(1)}s`);

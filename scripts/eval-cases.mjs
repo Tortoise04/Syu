@@ -14,6 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Judge } from '../src/guard/judge.ts';
+import { resolveCaseIndexDir } from '../src/guard/cases.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 const DATA = path.join(ROOT, 'data');
@@ -121,7 +122,9 @@ const baseOpts = {
 };
 
 const judgeA = new Judge(baseOpts); // before：不注入判例
-const judgeB = new Judge({ ...baseOpts, caseIndexDir: path.join(DATA, 'case-index') }); // after
+// after：注入判例。索引目录跟线上同源（SYU_CASE_INDEX 可覆盖）——若写成固定路径而索引确实搬走了，
+// B 组会加载不到索引、悄悄退化成 A 组，A/B 就成了 A/A，结论看似「无差异」。
+const judgeB = new Judge({ ...baseOpts, caseIndexDir: resolveCaseIndexDir(DATA) });
 
 function toInput(item) {
   const target = {

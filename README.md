@@ -106,7 +106,8 @@ src/
 | `data/state.json` | 当日预算、冷却、按条款计数、粗筛降级标记 | 否 |
 | `data/violations.jsonl` | 每条判定一行（含原文 ≤200 字、档位、置信度、理由、命中词、动作） | 否 |
 | `data/sent.jsonl` | 实际发出的内容（便于核对机器人说了什么） | 否 |
-| `data/db/guard.db` | 判定库（SQLite）：有结论的判定 + 人工标签 + 生效判例视图；`node scripts/build-db.mjs` 离线导入，运行时不读写 | 否 |
+| 判定库（SQLite） | 有结论的判定 + 人工标签 + 生效判例视图；`node scripts/build-db.mjs` 离线导入，运行时不读写。路径默认 `data/db/guard.db`，`SYU_DB` 可改（含原文，服务器建议指到共享目录外） | 否 |
+| 判例索引目录 | `cases.jsonl` + `bm25.json`，`node scripts/build-case-index.mjs` 从判定库的 `effective_cases` 生成。默认 `<dataDir>/case-index`，`SYU_CASE_INDEX` 可改 | 否 |
 | `data/learned-keywords.json` / `.jsonl` | 学到的词与审计流水 | 否 |
 | `data/console/bot.log`、`data/napcat.log` | 运行日志 | 否 |
 | `data/<YYYYMMDD>.jsonl` | 原始事件流（`collect.enabled=true` 时） | 否 |
@@ -133,6 +134,8 @@ src/
 | `MOCK_MODE` | `1` 时打出全部原始事件，线上必须 `0` |
 | `GUARD_CONFIG_PATH` | 配置文件路径，默认工程根目录 `config.json` |
 | `DEEPSEEK_API_KEY` | 终审密钥，只放 `.env`（`config.json` 会同步到两端） |
+| `SYU_DB` | 判定库路径，留空 = `data/db/guard.db`；只被离线脚本读 |
+| `SYU_CASE_INDEX` | 判例索引目录，留空 = `<dataDir>/case-index`；运行时与测试都按它找索引 |
 
 `config.json` 十节：`guard`（`keywords` / `thresholds` / `budget` / `linkWhitelist` / `rulesText` / `caps` / `silentSex` / `whitelist` / `exemptPhrases`）、`screen`（`baseUrl` / `model` / `enabled` / `timeoutMs` / `gatedTimeoutMs`）、`judge`（`baseUrl` / `model` / `maxTokens` / `timeoutMs` / `sample`）、`notify`（`enabled` / `adminQqs` / `recipients` / `groupRecipients`）、`collect`、`inbox`、`actions`、`dataDir`、`console`（`enabled` / `host` / `port` / `napcatDir` / `qqPath`）。
 
@@ -160,14 +163,17 @@ npm run console                         # 另一个终端：控制台 http://127
 | `node scripts/test-action.mjs` | 处置文案、档位、冷却、后果级通知策略、`guard.policy` |
 | `node scripts/test-screen-gate.mjs` | 粗筛证据闸门（空证据降 clean） |
 | `node scripts/test-learn.mjs` | 学词挡板与并入 `gated` |
-| `node scripts/test-cases.mjs` | 判例检索自测（自命中、变体查询、空查询），只读 `data/case-index` |
+| `node scripts/test-cases.mjs` | 判例检索自测（自命中、变体查询、空查询），只读判例索引目录（`SYU_CASE_INDEX`） |
 | `node scripts/test-case-inject.mjs` | 判例段注入自测（用假端点看 prompt 里有没有判例段） |
 | `node scripts/replay-notify.mjs` | 只读重放历史记录，对比改造前后两套通知口径（`--days=14`），不写文件 |
-| `node scripts/build-db.mjs` | 建判定库：把有结论的判定幂等导入 `data/db/guard.db`，导完抽样与源文件逐字段核对（`--verify=50`） |
+| `node scripts/build-db.mjs` | 建判定库：把有结论的判定幂等导入 `SYU_DB`（默认 `data/db/guard.db`），导完抽样与源文件逐字段核对（`--verify=50`） |
+| `node scripts/build-case-index.mjs` | 建判例索引：从判定库的 `effective_cases` 视图生成 `cases.jsonl` / `bm25.json`（负例不再漏 `screen` 通道） |
+| `node scripts/gen-annotate.mjs` | 用 `annotate-page.html` 模板把待标 CSV 生成单文件标注页 |
+| `node scripts/test-annotate.mjs` | 标注页：内嵌 JSON 可解析回来、`</script>` 转义、按钮文案 |
 | `node scripts/labels.mjs` | 人工标签：`stats` / `set <群号> <消息ID> <结论> [备注]` / `import-csv <csv>` / `list` |
 | `node scripts/test-db.mjs` | 判定库：导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 |
 
-本机实测（2026-11-27，Node v24.20.0）：
+本机实测（2026-11-27，Node v24.19.0）：
 
 | 检查 | 结果 |
 |---|---|
@@ -178,9 +184,10 @@ npm run console                         # 另一个终端：控制台 http://127
 | `test-action` | 全部通过，31 条 |
 | `test-screen-gate` | 全部通过，8 条断言 |
 | `test-learn` | 4 条通过、1 条失败（第 3 项"当日上限"，断言用硬编码日期，跨天后失效——夹具问题，不是学词逻辑问题，见[已知边界](#已知边界)） |
-| `test-cases` | 全过，7 项 |
+| `test-cases` | 全过，7 项（9,588 条索引：自命中 top1 96.8% / top3 99.8%，负例自命中 98.0%） |
 | `test-case-inject` | 全过，3 项 |
-| `test-db` | 全部通过，11 条 |
+| `test-db` | 全部通过，13 条 |
+| `test-annotate` | 全部通过，6 条 |
 
 ## 文档索引
 
@@ -212,6 +219,8 @@ npm run console                         # 另一个终端：控制台 http://127
 - **控制台只给本机用**。`isLoopback()` 拦截非回环请求，写操作还要求 `x-syu-console: 1` 请求头，没有鉴权体系、不做远程暴露。
 - **`scripts/test-learn.mjs` 第 3 项失败**：断言"当日上限"时用了硬编码日期，跨天后当日计数不为 0，用例会红。修法是让断言跟随 `localDate()`，未改。
 - **`.env.example` 未列 `GUARD_GROUP_OWNERS`**：变量本身在代码与 `.env` 里都支持（按群定向接收人），示例文件漏了这条注释。
+- **老判例索引 `data/case-index/` 已过期**（2,105 条，旧口径）。索引已迁到 `SYU_CASE_INDEX`；`.env` 里没写这个变量时运行时会回落到这个老目录，不报错、只是安静地用旧数据。
+- **服务器上 `D:/Syu/db` 仍在同步目录内**：服务器仓库根就是 `D:\Syu`，要真正脱离共享目录得指到仓库外（如 `D:/SyuLocal/`），或在 `.stignore` 排除 `/db/`、`/case-index/`。
 - **`守卫机器人方案.md` §8 的文件清单已过期**：里面写的 `guard/report.ts`、`actions.ts`、`commands.ts` 并不存在，实际为 `action.ts` / `pipeline.ts` / `level.ts` 等。以本文件和 `docs/architecture.md` 为准。
 
 ## 文档一致性

@@ -1,4 +1,6 @@
-// 建判定库：node scripts/build-db.mjs [--src=data/violations.jsonl] [--out=data/db/guard.db] [--rebuild] [--verify=50]
+// 建判定库：node scripts/build-db.mjs [--src=data/violations.jsonl] [--out=<路径>] [--rebuild] [--verify=50]
+//
+// 库路径：默认取环境变量 SYU_DB（.env 里可写），未设置时落到 <仓库>/data/db/guard.db。
 //
 // 读 data/violations.jsonl（只读，一个字节都不改），把「有结论的判定」幂等导入 SQLite。
 // 为什么要它（方案 §18，2026-11-27）：violations.jsonl 里九成多是「本地只记录」的零信息行，
@@ -17,9 +19,16 @@
 // 退出码：0 = 建成且核对通过；1 = 源文件缺失或核对不上。
 import fs from 'node:fs';
 import path from 'node:path';
-import { openDecisionDb, importViolationRecords, dbStats, hasVerdict, dbText } from '../src/decisions.ts';
+import { openDecisionDb, importViolationRecords, dbStats, hasVerdict, dbText, resolveDbPath } from '../src/decisions.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+
+// `.env` 里的 SYU_DB 也算配置（loadEnvFile 只补未设置的键，不覆盖父进程传入的值）。
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // 没有 .env：只用进程环境变量，与 config.ts 同口径
+}
 
 function arg(name, fallback) {
   const hit = process.argv.slice(2).find((a) => a.startsWith('--' + name + '='));
@@ -27,7 +36,7 @@ function arg(name, fallback) {
 }
 
 const SRC = path.resolve(ROOT, arg('src', 'data/violations.jsonl'));
-const OUT = path.resolve(ROOT, arg('out', 'data/db/guard.db'));
+const OUT = arg('out') === undefined ? resolveDbPath(ROOT) : path.resolve(ROOT, arg('out'));
 const REBUILD = process.argv.includes('--rebuild');
 const VERIFY = Number(arg('verify', '50')) || 0;
 

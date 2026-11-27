@@ -40,7 +40,7 @@
 | `src/guard/screen.ts` | 粗筛 A+B 举证式提示词与证据闸门 |
 | `src/console/ui.html` | 控制台单页（内联 CSS/JS，无构建步骤） |
 | `src/console/napcat-console.bat` | NapCat 启动器（`chcp 65001` 防中文乱码） |
-| `scripts/*.mjs` | 测试脚本（词表、状态、判定、处置、粗筛、学词、判例检索、判定库）+ `replay-notify.mjs` 通知口径重放 + `build-db.mjs` / `labels.mjs` 判定库与人工标签 + `restart-console.ps1`，每个自带断言与用途注释，是行为契约的第二份说明 |
+| `scripts/*.mjs` | 测试脚本（词表、状态、判定、处置、粗筛、学词、判例检索、判定库）+ `replay-notify.mjs` 通知口径重放 + `build-db.mjs` / `labels.mjs` / `build-case-index.mjs` 判定库、人工标签与判例索引 + `restart-console.ps1`，每个自带断言与用途注释，是行为契约的第二份说明 |
 
 ## 四、怎么读
 

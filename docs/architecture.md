@@ -148,7 +148,20 @@ reason keywords action cooledDown degraded [sampled sampleRoll sampleRate]
 | `labels` | 人工结论（none / atmosphere / harm / groupRisk）+ 备注 + 来源，同一主键以最后一次为准 |
 | `effective_cases`（视图） | 人工结论优先于模型的；`kind` = 无违规为 neg、其余为 pos |
 
-`impact` 在导入时回填（记录里已有就用记录里的，否则按 `impactOf(rule, severity)`）。实测 17.1 万行里进库 9,730 行，其余是"本地只记录"，留在 `violations.jsonl`。
+`impact` 在导入时回填（记录里已有就用记录里的，否则按 `impactOf(rule, severity)`）。实测 17.2 万行里进库 9,778 行，其余是"本地只记录"，留在 `violations.jsonl`。
+
+**库与索引的落位**（2026-11-27）：两者都含群聊原文，按 `AGENTS.md` §3 走 D 盘本地，不进共享目录。默认值只有一处来源——`decisions.ts` 的 `resolveDbPath()`（读 `SYU_DB`，默认 `<仓库>/data/db/guard.db`）与 `cases.ts` 的 `resolveCaseIndexDir()`（读 `SYU_CASE_INDEX`，默认 `<dataDir>/case-index`）；建库、标注、建索引、三个测试脚本全部调它们，不各写一份。
+
+**判例索引**（第五份，`scripts/build-case-index.mjs` 生成，运行时只读）：源是 `effective_cases` 视图——有人工结论用人工的，否则用模型的，所以标注回流后重建索引即生效，脚本不用改。
+
+| 口径 | 做法 | 为什么 |
+|---|---|---|
+| 正负 | 直接取视图的 `kind`（无违规为 neg） | 旧脚本按通道白名单猜，漏了 `screen` 通道 7,800 多条负例 |
+| 去重 | 键 `${kind}:${归一化文本}`，留最高档位/置信度，记 `hitCount` | 同一句被判过几十次，参照里只该出现一次 |
+| 档位 | 负例写 0，正例抬到 ≥1，原始值另存 `modelSeverity` | 负例的档位会被判例块读成"没违规"，正例出现"R3 · 0 级"是噪声 |
+| 回溯 | `cases.jsonl` 存群号 / 消息ID / 时间戳 / `impact` / `impactSource` | 一条判例要能查到它来自哪条原始判定 |
+
+**`formatCasesBlock()` 的口径没动**：改了检测行为就变，历史 A/B 全部不可比。实测 9,588 条入库（正例 1,404 / 负例 8,185，5.8:1），2.9 MB + 2.5 MB，建立 0.2 秒。
 
 ## 6. 状态与预算语义
 
@@ -262,7 +275,8 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `data/sent.jsonl` | 机器人到底说了什么（原文） |
 | `data/console/bot.log` / `napcat.log` | 进程层发生了什么（启动参数、降级、重连、错误） |
 | `data/<YYYYMMDD>.jsonl`（`collect`） | 原始事件长什么样（含原文与群号，仅服务器本地） |
-| `data/db/guard.db` | 历史上有结论的判定查得动：按条款 / 强度 / 后果级 / 人筛选；人工结论在 `labels`，`effective_cases` 是两者合一 |
+| 判定库（`SYU_DB`） | 历史上有结论的判定查得动：按条款 / 强度 / 后果级 / 人筛选；人工结论在 `labels`，`effective_cases` 是两者合一 |
+| 判例索引（`SYU_CASE_INDEX`） | 终审当时能参照哪些历史判例：`cases.jsonl` 每行带群号 / 消息ID / 时间戳，可回溯 |
 
 启动日志一次性打全当前姿态：dryRun 开关、守卫群数、抽样率、采集开关、`#test` 运维名单、收件箱、条款封顶、通知策略、按群定向接收人、热加载状态。出问题先看这一屏。
 
@@ -280,7 +294,10 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `scripts/test-screen-gate.mjs` | 证据闸门（空证据降 `clean`） | 8 条断言全过 |
 | `scripts/test-learn.mjs` | 学词挡板、重复、并入 `gated` | 4 过 1 失败（见下） |
 | `scripts/replay-notify.mjs` | 用历史记录重放，对比改造前后两套通知口径（只读，不写文件） | 退出码 0 = 新口径没有多出通知、判 0 档通知为 0 |
-| `scripts/test-db.mjs` | 导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 | 11 条全过 |
+| `scripts/test-cases.mjs` | 自命中、变体查询、空查询、负例可检索、输出格式 | 7 项全过（9,588 条索引：top1 96.8% / top3 99.8%，负例自命中 98.0%） |
+| `scripts/test-case-inject.mjs` | 判例段真的进 prompt；不传索引时零变化；索引缺失时静默退化 | 3 项全过 |
+| `scripts/test-db.mjs` | 导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 | 13 条全过 |
+| `scripts/test-annotate.mjs` | 标注页：内嵌 JSON 可解析、`</script>` 转义、按钮文案 | 6 条全过 |
 
 已知失败（唯一一条）：`test-learn` 第 3 项"当日上限"。夹具把 20 条审计行的时间戳写成固定值 `2026-11-02T09:40:00+08:00`（脚本第 31 行 `TS`），而 `recordLearned()` 只统计 `localDate(now)` 当天的审计行（`learn.ts` 第 153/192 行），跨天后当天计数为 0，于是"应该被上限拦住"的那次收词仍然成功，断言失败。这是夹具与时间耦合，不是学词逻辑缺陷。修法：夹具时间戳改用当天，或断言传 `now` 覆盖。
 
@@ -317,4 +334,4 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 - **加条款**：`RuleId` 加枚举 → `action.RULE_TITLES` 加人话 → `rulesText` 加原文 → 词表加词 → 测试补断言。
 - **加处置档**：`Severity` 与 `actionOf()` 一起改，注意 `caps` 与 `impactOf()` 的边界要跟着复核。
 - **调通知口径**：改 `config.json` 的 `guard.policy`（热加载生效）；要改后果级的归类规则则改 `level.ts` 的 `impactOf()`，并重跑 `replay-notify.mjs` 看通知集合变了多少。
-- **接判例索引**：`data/db/guard.db` 的 `effective_cases` 视图就是判例来源（人工结论优先于模型的），判例索引改读它即可，不用再从 `violations.jsonl` 里筛。
+- **判例索引换检索器**：`cases.ts` 只暴露 `loadCaseIndex()` / `searchCases()` 两个入口，换成向量或混合检索是在这个接口后面换实现，`judge.ts` 不用动。当前的索引已从 `effective_cases` 生成（2026-11-27），标注回流后重建即可。
