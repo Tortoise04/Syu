@@ -17,7 +17,7 @@
 换一次，之后 `git push` 不带任何参数：
 
 ```bash
-cd C:\Users\Dylan\Desktop\share\Syu
+cd "%USERPROFILE%\Desktop\share\Syu"
 git remote set-url origin ssh://git@ssh.github.com:443/Tortoise04/Syu.git
 git push
 ```
