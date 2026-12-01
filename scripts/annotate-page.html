@@ -36,6 +36,13 @@
     color:#cfd6e6; background:#1f2533; border:1px solid var(--line);
   }
   .tools button:active { background:#2a3244; }
+  /* 三条筛选：标完的条目必须能翻回去改，否则「标错了只能清空重来」。 */
+  .filters { display:flex; gap:6px; margin-bottom:6px; }
+  .filters button {
+    flex:1; font:inherit; font-size:13px; padding:6px 4px; border-radius:8px;
+    color:#8d9aae; background:#191e29; border:1px solid var(--line);
+  }
+  .filters button.on { color:#fff; background:#2c3a55; border-color:#4c8dff; }
 
   main { padding:14px 14px 8px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 16px 14px; }
@@ -99,16 +106,30 @@
     background:#2b3346; color:#fff; padding:7px 16px; border-radius:999px; font-size:14px;
     opacity:0; transition:opacity .15s; pointer-events:none; z-index:20; white-space:nowrap;
   }
-  #boot { padding:24px 18px; font-size:16px; line-height:1.7; color:#ffb4b4; }
+  /* 脚本没跑起来时盖住整页：否则用户看到的是一排「点了没反应的按钮」，
+     会把「预览器不执行脚本」误判成「页面坏了」。2026-12-01 第二次踩到。 */
+  #boot {
+    position:fixed; inset:0; z-index:9999; background:#161a22;
+    padding:32px 22px; font-size:17px; line-height:1.9; color:#ffb4b4;
+  }
+  #boot b { color:#fff; }
+  #boot .why { display:block; margin-top:14px; color:#9fb0c8; font-size:15px; }
 </style>
 </head>
 <body>
-<div id="boot">这个预览器不执行脚本。请把文件存到手机后，用 <b>Chrome / Edge / Safari</b> 打开；或让电脑开一个局域网网址，用浏览器访问。</div>
-<noscript><div style="padding:24px 18px;font-size:16px;line-height:1.7;color:#ffb4b4;">浏览器禁用了脚本，请换浏览器打开。</div></noscript>
+<div id="boot">按钮点了没反应？因为打开它的是<b>预览器</b>，不是浏览器，脚本根本没跑。
+<b>把文件拖进 Chrome / Edge 窗口</b>（手机上用「用浏览器打开」），按钮就正常了。
+<span class="why">微信 / QQ / 网盘 / 文件管理器的内置预览都不执行脚本。看到这一页就说明当前打开方式不对，不是页面坏了。</span></div>
+<noscript><div style="position:fixed;inset:0;z-index:9999;background:#161a22;padding:32px 22px;font-size:17px;line-height:1.9;color:#ffb4b4;">浏览器禁用了脚本，请换浏览器打开。</div></noscript>
 
 <header>
   <div class="hrow"><b>标注 · 后果级</b><span id="stat">0 <i>/ 0</i></span></div>
   <div class="progress"><div id="bar"></div></div>
+  <div class="filters">
+    <button class="f on" data-f="todo">未标</button>
+    <button class="f" data-f="done">已标</button>
+    <button class="f" data-f="all">全部</button>
+  </div>
   <div class="tools">
     <button id="prevBtn">← 上一条</button>
     <button id="nextBtn">下一条 →</button>
@@ -210,11 +231,17 @@
           '<textarea id="note" rows="1" placeholder="备注（可选）：为什么判错 / 应该算哪一级">' + (rec && rec.note ? esc(rec.note) : '') + '</textarea>' +
           '<div class="cardfoot">' +
             '<button id="copyBtn">复制结果</button>' +
-            '<button id="clearBtn">清空标注</button>' +
+            (rec ? '<button id="unmarkBtn">取消本条</button>' : '') +
+            '<button id="clearBtn">清空全部</button>' +
           '</div>' +
           '<div id="exportHint"></div>' +
         '</div>';
       document.getElementById('copyBtn').addEventListener('click', copyAll);
+      var unmarkBtn = document.getElementById('unmarkBtn');
+      if (unmarkBtn) unmarkBtn.addEventListener('click', function () {
+        delete store[it.id];
+        save(); render(); toast('#' + it.id + ' 已取消标注');
+      });
       document.getElementById('clearBtn').addEventListener('click', function () {
         if (!window.confirm('清空这台设备上的全部标注？不可恢复。')) return;
         store = {}; save(); idx = 0; render(); toast('已清空');
@@ -229,7 +256,8 @@
       store[it.id] = { tier: tier, note: noteEl ? noteEl.value.trim() : '', at: new Date().toISOString() };
       save();
       toast('#' + it.id + ' → ' + TIER_NAME[tier]);
-      if (filter === 'todo') { render(); } else { idx++; render(); }
+      // 未标队列里这条会被过滤掉，画面自然前进；已标/全部里留在原地，方便核对和改判
+      render();
     }
     function step(d) {
       var list = view();
@@ -240,6 +268,15 @@
     document.querySelectorAll('.tiers button').forEach(function (b) {
       b.addEventListener('click', function () { mark(Number(b.dataset.tier)); });
     });
+    var filterBtns = document.querySelectorAll('.filters button');
+    function setFilter(f) {
+      filter = f; idx = 0;
+      filterBtns.forEach(function (b) { b.classList.toggle('on', b.dataset.f === f); });
+      render();
+    }
+    filterBtns.forEach(function (b) {
+      b.addEventListener('click', function () { setFilter(b.dataset.f); });
+    });
     document.getElementById('prevBtn').addEventListener('click', function () { step(-1); });
     document.getElementById('nextBtn').addEventListener('click', function () { step(1); });
     document.getElementById('jumpBtn').addEventListener('click', function () {
@@ -247,10 +284,18 @@
       if (v == null) return;
       var n = parseInt(v, 10);
       if (isNaN(n)) return;
-      filter = 'all';
+      setFilter('all');
       var pos = ITEMS.findIndex(function (it) { return it.id === n; });
       idx = pos < 0 ? 0 : pos;
       render();
+    });
+    // 电脑上加标更快：0–3 判级，←→ 翻条
+    document.addEventListener('keydown', function (e) {
+      var tag = e.target && e.target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.key >= '0' && e.key <= '3' && e.key.length === 1) { mark(Number(e.key)); return; }
+      if (e.key === 'ArrowLeft') step(-1);
+      if (e.key === 'ArrowRight') step(1);
     });
 
     function resultsCsv() {

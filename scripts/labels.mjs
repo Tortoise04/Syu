@@ -89,12 +89,31 @@ if (cmd === 'stats') {
   if (!Number.isInteger(size) || size < 0) die('--size 要是非负整数');
   const outArg = flag('out');
   const out = outArg === undefined ? path.join(ROOT, 'data', 'labels', `待标-${localYmd(new Date())}.csv`) : path.resolve(process.cwd(), outArg.slice(6));
+  // --impacts=harm:60,groupRisk:40 → 定向抽（不分给其它层），用于第二轮补样
+  const impactsArg = flag('impacts');
+  let quotas;
+  if (impactsArg !== undefined) {
+    quotas = {};
+    for (const part of impactsArg.slice(10).split(',')) {
+      const [name, num] = part.split(':');
+      const key = parseVerdict((name ?? '').trim());
+      const n = Number((num ?? '').trim());
+      if (key === null) die(`--impacts 里的层名不认识：${name}（认 none / atmosphere / harm / groupRisk，也认中文）`);
+      if (!Number.isInteger(n) || n < 0) die(`--impacts 里的条数要是非负整数：${part}`);
+      quotas[key] = n;
+    }
+    if (Object.keys(quotas).length === 0) die('--impacts 至少要写一层');
+  }
+  // --rule=R4,R11 → 只抽这些条款（补漏报样本时用）
+  const ruleArg = flag('rule');
+  const rules = ruleArg === undefined ? undefined : ruleArg.slice(7).split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+  if (rules !== undefined && rules.length === 0) die('--rule 至少要写一个条款');
   // 页面把进度按「批次名」存在浏览器里；覆盖同名文件会让已经点过的进度对不上，所以默认不覆盖
   if (fs.existsSync(out) && !argv.includes('--force')) {
     die(`已存在 ${out}。换一个 --out，或确认这一批没标过再加 --force 覆盖。`);
   }
   const db = openDecisionDb(DB);
-  const rows = pickLabelBatch(db, { size });
+  const rows = pickLabelBatch(db, quotas === undefined ? { size, rules } : { quotas, rules });
   if (rows.length === 0) die('库里没有待标的判定了。');
   const header = ['编号', '现判档位', '时间', '群号', 'QQ', '昵称', '消息ID', '原话', '条款', '置信度', '通道', '判定理由', '是否送云', '模型后果级', '人工档位', '人工备注'];
   const lines = [
@@ -108,8 +127,12 @@ if (cmd === 'stats') {
   fs.writeFileSync(out, '\ufeff' + lines.join('\r\n') + '\r\n', 'utf8');
   const by = {};
   for (const r of rows) by[NAMES[r.impact]] = (by[NAMES[r.impact]] || 0) + 1;
+  const bySev = {};
+  for (const r of rows) bySev[r.severity] = (bySev[r.severity] || 0) + 1;
   console.log(`待标批次：${out}`);
-  console.log(`  ${rows.length} 条（炸群级全收，其余均分）：${Object.entries(by).map(([k, v]) => `${k} ${v}`).join('、')}`);
+  console.log(`  ${rows.length} 条（${quotas === undefined ? '炸群级全收，其余均分' : '定向：' + Object.entries(quotas).map(([k, v]) => `${NAMES[k]} ${v}`).join('、')}）：${Object.entries(by).map(([k, v]) => `${k} ${v}`).join('、')}`);
+  // 整批同档 = 标了也算不出差异（2026-12-01 用户要求：全 0 档的批次不要塞给他）
+  console.log(`  档位分布：${[0, 1, 2, 3].map((s) => `${s} 档 ${bySev[s] || 0}`).join('、')}${Object.keys(bySev).length === 1 ? '  ← 整批同档，没有区分度，换一批' : ''}`);
   console.log(`  下一步：node scripts/gen-annotate.mjs "${out}"`);
 } else if (cmd === 'set') {
   needDb();

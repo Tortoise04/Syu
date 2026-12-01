@@ -90,7 +90,7 @@ pipeline.handleMessage()
 | 判定 | `guard/screen.ts` | Ollama 粗筛、举证式提示词、证据闸门 | `screener.screen()` → `ScreenResult` |
 | 判定 | `guard/judge.ts` | 云端终审、system prompt、JSON 解析与降级 | `judge.judge()` → `JudgeResult` |
 | 判定 | `guard/pipeline.ts` | 主流程、四道闸、记录构造、举报通道 | `handleMessage()` / `handleReport()` |
-| 判定 | `guard/level.ts` | 后果级（氛围 / 伤人 / 炸群）与通知策略（要不要私聊叫醒主人） | `impactOf()` / `shouldNotify()` |
+| 判定 | `guard/level.ts` | 后果级兜底（氛围 / 伤人 / 炸群）与通知策略（要不要私聊叫醒主人） | `impactOf()`（兜底）/ `shouldNotify()` |
 | 判定 | `guard/silentSex.ts` | 色情条款的静默闸门 | 分"群里出声"与"只私聊" |
 | 判定 | `guard/learn.ts` | 从 `span` 学词、挡板与审计 | `recordLearned()` |
 | 判定 | `guard/sample.ts` | 确定性抽样 | `drawSample()` / `describeDraw()` |
@@ -213,7 +213,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 
 - **冷却**：同群同人 5 分钟（`COOLDOWN_MS`），冷却中的判定不进群，仍记录且标 `cooledDown`。对所有档一视同仁（2026-11-27 起没有"升 3 绕过冷却"的例外）。
 - **静默闸门**（`silentSex.ts`）：色情类条款（R7 / REDLINE）只有"极端"文字才在群里出声，其余群里一字不发、私聊照发。七组判据：交易、招嫖、站点、猥亵、长篇、导流、换脸；未成年/恋童、口嗨绕词、新闻讨论只走私聊。词表在 `guard.silentSex.extreme`，站点与长篇两组是谓词判定，词表留空。
-- **后果级与通知**（`level.ts`，2026-11-27）：判定只回答发生了什么——`impactOf()` 按条款与强度给出 `atmosphere`（氛围）/ `harm`（伤人）/ `groupRisk`（炸群），强度 0 是 `none`。要不要私聊由 `guard.policy` 决定，默认只有炸群级即时通知（红线、R11、R3 的 3 档），且置信度要过档位门槛。伤人级配的是 `digest`，日报未做，等同不通知。"同日同群同条款第 2 次自动升 3 档"已拿掉。
+- **后果级与通知**（`level.ts`，2026-11-27；2026-12-01 改由终审直判）：判定只回答发生了什么——终审在同一个 JSON 里直接给出 `atmosphere`（氛围）/ `harm`（伤人）/ `groupRisk`（炸群），强度 0 是 `none`。`impactOf(rule, severity)` 降级为兜底，只在模型没给、解析失败或判定降级时用。要不要私聊由 `guard.policy` 决定，默认只有炸群级即时通知，且置信度要过档位门槛。伤人级配的是 `digest`，日报未做，等同不通知。记录用 `impactSource`（`model` / `rule`）区分这一条是模型判的还是兜底算的。"同日同群同条款第 2 次自动升 3 档"已拿掉。
 
 接收人解析顺序：`GUARD_GROUP_OWNERS` 里该群的定向接收人 → 全局 `OWNER_QQ`；管理员 = `ADMIN_QQ` ∪ `config.notify.adminQqs`；通知人 = `NOTIFY_QQ` ∪ `config.notify.recipients`，通知人零权限（不进运维名单、不豁免、不收私聊收件箱）。
 
@@ -333,5 +333,5 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 - **多实例**：不同 `GUARD_CONFIG_PATH` + 不同 `dataDir` + 不同端口，互不干扰。
 - **加条款**：`RuleId` 加枚举 → `action.RULE_TITLES` 加人话 → `rulesText` 加原文 → 词表加词 → 测试补断言。
 - **加处置档**：`Severity` 与 `actionOf()` 一起改，注意 `caps` 与 `impactOf()` 的边界要跟着复核。
-- **调通知口径**：改 `config.json` 的 `guard.policy`（热加载生效）；要改后果级的归类规则则改 `level.ts` 的 `impactOf()`，并重跑 `replay-notify.mjs` 看通知集合变了多少。
+- **调通知口径**：改 `config.json` 的 `guard.policy`（热加载生效）；要改后果级的判法则改 `judge.ts` 的判据小节，并重跑 `replay-notify.mjs` 看通知集合变了多少。`level.ts` 的 `impactOf()` 只是兜底，改它只影响降级记录与历史回填。
 - **判例索引换检索器**：`cases.ts` 只暴露 `loadCaseIndex()` / `searchCases()` 两个入口，换成向量或混合检索是在这个接口后面换实现，`judge.ts` 不用动。当前的索引已从 `effective_cases` 生成（2026-11-27），标注回流后重建即可。
