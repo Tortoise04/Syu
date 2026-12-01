@@ -91,7 +91,9 @@ function decision(over = {}) {
  * 红线 / R11 / R3 的 3 档才发证据私聊。测试里用 R11 的 3 档代表炸群级。
  */
 function instant(over = {}) {
-  return decision({ rule: 'R11', severity: 3, action: 'escalate', ...over });
+  // impact 要跟着改（2026-12-01）：shouldNotify 现在优先读判定自己的 impact，
+  // 只改 rule/severity 会留个 harm 的旧值，测试就跟线上不一致了。
+  return decision({ rule: 'R11', severity: 3, action: 'escalate', impact: 'groupRisk', ...over });
 }
 function target(over = {}) {
   return { messageId: 90001, userId: USER, nickname: '小明', text: '加我微信 卖号 广告', ...over };
@@ -651,12 +653,28 @@ await test('25) 后果级：红线 / R11 / R3 的 3 档才是炸群，R4、R7 �
   assert.equal(shouldNotify({ rule: 'REDLINE', severity: 0 }), false, '所以也不通知');
   assert.equal(shouldNotify({ rule: 'R11', severity: 3 }), true, '开盒人肉即时通知');
   assert.equal(shouldNotify({ rule: 'R11', severity: 0 }), false, '判 0 档的开盒（游戏语境）不通知——旧口径这里会报秒杀');
-  assert.equal(impactOf({ rule: 'R7', severity: 2 }), 'harm', 'R7 归伤人');
-  assert.equal(shouldNotify({ rule: 'R7', severity: 3 }), false, '涉黄不通知（2026-11-18 的决定不变）');
+  assert.equal(impactOf({ rule: 'R7', severity: 2 }), 'atmosphere', 'R7 归氛围（2026-12-01 用户拍板，作废 11-18 的归伤人）');
+  assert.equal(shouldNotify({ rule: 'R7', severity: 3 }), false, '涉黄不通知');
   assert.equal(
     shouldNotify({ rule: 'R4', severity: 3 }, { ...DEFAULT_POLICY, harm: { notify: 'instant' } }),
     true,
     '策略表把伤人改成即时，就按表走',
+  );
+  // 2026-12-01：判定自己的 impact 优先，条款与档位只在缺失时兜底
+  assert.equal(
+    shouldNotify({ rule: 'R11', severity: 3, impact: 'atmosphere' }),
+    false,
+    '模型说「就是玩笑」时，R11 也不再自动叫醒主人',
+  );
+  assert.equal(
+    shouldNotify({ rule: 'R3', severity: 3, impact: 'groupRisk' }),
+    true,
+    '模型判炸群，即时通知',
+  );
+  assert.equal(
+    shouldNotify({ rule: 'R4', severity: 1, impact: 'harm' }),
+    false,
+    '伤人档默认只进日报，不即时叫醒',
   );
 });
 

@@ -3,6 +3,8 @@ import type {
   Channel,
   ContextItem,
   Decision,
+  Impact,
+  ImpactSource,
   JudgeInput,
   JudgeResult,
   KeywordHit,
@@ -267,6 +269,8 @@ function recordOf(meta: RecordMeta, decision: Decision, extraRules: RuleId[], no
     severity: decision.severity,
     // 后果级只在强度 ≥ 1 时写（方案 §4）：老记录没有这个字段，读的一侧按 none 处理
     ...(decision.impact === 'none' ? {} : { impact: decision.impact }),
+    // 出处要单独写：强度 0 的记录没有 impact，但 impactSource 仍能告诉读的一侧「这是规则算的」
+    impactSource: decision.impactSource,
     confidence: decision.confidence,
     reason: decision.reason,
     keywords: meta.keywords,
@@ -317,6 +321,7 @@ function flatResult(args: FlatArgs): PipeResult {
     degraded: args.degraded,
     cooledDown: false,
     impact: 'none',
+    impactSource: 'rule',
   };
   const meta: RecordMeta = {
     groupId: groupIdOf(args.ev),
@@ -471,6 +476,7 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
       degraded: true,
       cooledDown: false,
       impact: 'none',
+      impactSource: 'rule',
     };
     return { decision, record: recordOf(meta, decision, [], now) };
   }
@@ -546,12 +552,34 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
     }
   }
 
+  /**
+   * 后果级（2026-12-01，方案 §21）：终审直接判，判不了才用 impactOf 兜底。
+   * 三条硬规则：
+   * - 强度归 0 就不可能有后果（R11 游戏语境降级、封顶到 0）→ none。不许留着模型给的
+   *   groupRisk 去触发私聊，那正是 11-19 以来 45 条假秒杀通知的老毛病。
+   * - 模型判了违规却给 none = 自相矛盾，当作没给，走兜底。
+   * - 其余用模型的，记录里标 impactSource=model，与兜底的区分开（否则评测会把两批混着算）。
+   */
+  let impact: Impact;
+  let impactSource: ImpactSource;
+  if (severity <= 0) {
+    impact = 'none';
+    impactSource = 'rule';
+  } else if (judged.impact !== undefined && judged.impact !== 'none') {
+    impact = judged.impact;
+    impactSource = 'model';
+  } else {
+    impact = impactOf({ rule, severity });
+    impactSource = 'rule';
+  }
+
   const decision: Decision = {
     channel,
     rule,
     severity,
-    // 后果级按条款 + 强度算（方案 §4）：通知与否到 level.ts 的 shouldNotify 里再定
-    impact: impactOf({ rule, severity }),
+    // 后果级（2026-12-01）：终审直接判，判不了才用 impactOf 兜底（方案 §21）
+    impact: impact,
+    impactSource: impactSource,
     confidence,
     action,
     reason,

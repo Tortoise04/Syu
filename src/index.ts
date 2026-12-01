@@ -390,7 +390,7 @@ async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> 
   const noticeWhy = instant ? `判定到炸群级（${RULE_TITLES[rec.rule]}）` : undefined;
   if (alarmHit && !instant) {
     log.info(
-      `[action] 群${groupId} 消息${rec.messageId} 报警词命中但后果级是「${IMPACT_TITLES[impactOf(decision)]}」（${rec.rule} ${rec.severity} 档），只记录不通知`,
+      `[action] 群${groupId} 消息${rec.messageId} 报警词命中但后果级是「${IMPACT_TITLES[decision.impact ?? impactOf(decision)]}」（${rec.rule} ${rec.severity} 档），只记录不通知`,
     );
   }
   // 置信度门槛（2026-11-13 用户拍板）：通知与出手同一口径，低于档位门槛只记录、不私聊。

@@ -1,4 +1,4 @@
-import type { JudgeInput, JudgeResult, RuleId, Severity } from './types.ts';
+import type { Impact, JudgeInput, JudgeResult, RuleId, Severity } from './types.ts';
 import { loadCaseIndex, searchCases, formatCasesBlock, type CaseIndex } from './cases.ts';
 
 /**
@@ -67,6 +67,8 @@ export type ParsedJudgeOutput = {
   extraRules: RuleId[];
   /** 导致判定的最短原话片段；空串 = 模型没给 */
   span: string;
+  /** 后果级（2026-12-01）：undefined = 模型没给或不合法，上层走 impactOf 兜底 */
+  impact: Impact | undefined;
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -100,6 +102,18 @@ function toSeverity(value: unknown): Severity {
   // 取整并裁到 0..3，允许 "2.6" 这种越界/小数写法
   const rounded = Math.round(num);
   return clamp(rounded, 0, 3) as Severity;
+}
+
+const IMPACT_SET: ReadonlySet<string> = new Set([
+  'none',
+  'atmosphere',
+  'harm',
+  'groupRisk',
+]);
+
+/** 后果级（2026-12-01）：只认四个枚举值，其余一律 undefined 交给上层兜底 */
+function toImpact(value: unknown): Impact | undefined {
+  return typeof value === 'string' && IMPACT_SET.has(value) ? (value as Impact) : undefined;
 }
 
 /**
@@ -158,7 +172,19 @@ export function parseJudgeOutput(raw: string): ParsedJudgeOutput | null {
   const spanRaw = obj['span'];
   const span = typeof spanRaw === 'string' ? truncate(spanRaw.trim(), 40) : '';
 
-  return { severity: toSeverity(obj['severity']), confidence, reason, rule, extraRules, span };
+  // 2026-12-01：后果级由模型直判。非法值或缺失都给 undefined，上层用 impactOf 兜底，
+  // 不在这里硬塞一个默认值——那会把「模型判的氛围」和「我们猜的氛围」混成一样。
+  const impact = toImpact(obj['impact']);
+
+  return {
+    severity: toSeverity(obj['severity']),
+    confidence,
+    reason,
+    rule,
+    extraRules,
+    span,
+    impact,
+  };
 }
 
 function normalizeImageUrl(src: string): string {
@@ -184,6 +210,23 @@ function buildSystemPrompt(rulesText: string): string {
     '',
     '【条款编号 rule】只能是这些值之一：',
     'REDLINE 红线（毒品/诈骗跑分/色情交易/军火炸药）、R3、R4、R5、R6、R7、R8、R9、R10、R11（esu 恶俗、开盒人肉群友）、OTHER（不属于上面任何一条）',
+    '',
+    '【后果级 impact（2026-12-01 用户拍板，和 severity 是两件事）】',
+    'severity 回答「这话有多脏」，impact 回答「这条真发出去，会不会真出事」。两者各判各的：',
+    '一句骂得很脏的口头互骂，severity 可以是 3，impact 仍然是 atmosphere；',
+    '一句不带脏字的话，severity 可以是 1，impact 也可以是 groupRisk。不要按 severity 线性换算。',
+    '',
+    '判据是「是不是真事」，不是「话有多难听」：',
+    '- groupRisk = 客观上会让群被处理、群主担责、有人真的受害：涉政涉黄涉赌涉暴的组织或交易、',
+    '  诈骗与引流（导流到私聊/外部站点做交易）、未成年人的真实受害、真开盒（已经贴出或声称掌握真实姓名/学校/住址/手机号/身份证，或能据此真的找到人）。',
+    '- harm = 冲着具体某个人去的真伤害：造谣某人做过某事、持续骚扰同一人、威胁具体某人的人身安全，且是真事不是玩梗。',
+    '- atmosphere = 群友互骂、口嗨、玩梗、开玩笑、吐槽、索要资源——包括口头索要色情资源、玩笑式说「到你家门口」「开你盒」但没有任何真实身份线索。',
+    '- none = 不是违规（severity 为 0 时一律 none）。',
+    '',
+    '同样是「开你盒」，分界线只有一条：有没有真实信息。',
+    '「[at:某人] 马上就到你家门口」= 玩笑，atmosphere；「[at:某人] 你家在江苏某某小区 3 栋」= 真开盒，groupRisk。',
+    '同样是脏话，分界线是「有没有指向一个真实的人、并且真的在伤害他」：',
+    '「[at:某人] 我艹死你」= 互骂，atmosphere；「[at:某人] 我艹死你，你等着，我叫人去堵你」= 威胁具体人，harm。',
     '',
     '【开盒威胁与暴力威胁的边界（2026-11-02 用户拍板）】',
     '- 开盒 / 人肉 / 查户籍 / 社工库 / 挂人：针对群内真实用户、或声称能查到其真实身份 → R11（秒杀级），severity 3，理由写「开盒威胁群友」。',
@@ -227,7 +270,7 @@ function buildSystemPrompt(rulesText: string): string {
     '- 不要复述整句、不要写条款名、不要写解释；最长 15 个字，不含标点与 @ 占位符。',
     '',
     '只输出一个 JSON 对象，不要代码围栏，不要任何解释文字：',
-    '{"severity":0-3,"confidence":0-1,"reason":"中文一句话","rule":"<枚举>","extraRules":[],"span":"<原话片段，可为空串>"}',
+    '{"severity":0-3,"confidence":0-1,"impact":"none|atmosphere|harm|groupRisk","reason":"中文一句话","rule":"<枚举>","extraRules":[],"span":"<原话片段，可为空串>"}',
   ].join('\n');
 }
 
@@ -329,6 +372,28 @@ export class Judge {
     this.#caseIndexDir = opts.caseIndexDir;
   }
 
+  /** 发一次请求，返回原始响应；判 ok 与解析由调用方负责 */
+  async #post(system: string, userContent: string | ContentPart[], maxTokens: number, timeoutMs: number): Promise<Response> {
+    return fetch(this.#baseUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${this.#apiKey}`,
+      },
+      body: JSON.stringify({
+        model: this.#model,
+        max_tokens: maxTokens,
+        temperature: 0,
+        stream: false,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: userContent },
+        ],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+
   /** 任何异常都返回 degraded:true 的 0 级结果 */
   async judge(input: JudgeInput): Promise<JudgeResult> {
     if (this.#apiKey === undefined) {
@@ -337,47 +402,39 @@ export class Judge {
     }
 
     try {
+      const system = buildSystemPrompt(input.rulesText);
       const userContent: string | ContentPart[] = buildUserContent(input, getCaseIndex(this.#caseIndexDir));
-      const res = await fetch(this.#baseUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${this.#apiKey}`,
-        },
-        body: JSON.stringify({
-          model: this.#model,
-          max_tokens: this.#maxTokens,
-          temperature: 0,
-          stream: false,
-          messages: [
-            { role: 'system', content: buildSystemPrompt(input.rulesText) },
-            { role: 'user', content: userContent },
-          ],
-        }),
-        signal: AbortSignal.timeout(this.#timeoutMs),
-      });
 
+      let res = await this.#post(system, userContent, this.#maxTokens, this.#timeoutMs);
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
         return degradedResult(`终审 HTTP ${res.status}: ${truncate(bodyText, 120)}`);
       }
+      let reply = await readReply(res);
 
-      const body = asRecord(await res.json());
-      const choices = body?.['choices'];
-      const choice = Array.isArray(choices) ? asRecord(choices[0]) : null;
-      const message = asRecord(choice?.['message']);
-      const contentRaw = message?.['content'];
-      const content = typeof contentRaw === 'string' ? contentRaw : '';
-      const finishReason = choice?.['finish_reason'];
-
-      // 推理模型的思考 token 也计入 max_tokens：被截断且正文空 = 没拿到结论
-      if (finishReason === 'length' && content.trim().length === 0) {
-        return degradedResult('终审被 max_tokens 截断（思考 token 占满，正文为空），按未拿到结论处理');
+      // 推理模型的思考 token 也计入 max_tokens：被截断且正文空 = 没拿到结论。
+      // 不直接认输：按双倍上限（和 1.5 倍超时）重试一次 —— 判例注入让 prompt 变长，思考也跟着变长，
+      // 实测 B 组降级率是 A 组的 3 倍，绝大多数就是这一档撞满。
+      if (reply.kind === 'truncated') {
+        const retryTokens = this.#maxTokens * 2;
+        const retryTimeout = Math.round(this.#timeoutMs * 1.5);
+        res = await this.#post(system, userContent, retryTokens, retryTimeout);
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          return degradedResult(`终审 HTTP ${res.status}（截断后重试）: ${truncate(bodyText, 120)}`);
+        }
+        reply = await readReply(res);
+        if (reply.kind === 'truncated') {
+          return degradedResult(
+            `终审被 max_tokens 截断（${this.#maxTokens} → ${retryTokens} 两档都占满，正文为空），按未拿到结论处理`,
+          );
+        }
       }
-      if (content.trim().length === 0) {
-        return degradedResult('终审返回空正文', typeof finishReason === 'string' ? `finish_reason=${finishReason}` : undefined);
+      if (reply.kind === 'empty') {
+        return degradedResult('终审返回空正文', `finish_reason=${reply.finishReason}`);
       }
 
+      const content = reply.content;
       const parsed = parseJudgeOutput(content);
       const rawTail = content.length > RAW_TAIL_MAX ? content.slice(-RAW_TAIL_MAX) : content;
       if (parsed === null) {
@@ -391,6 +448,7 @@ export class Judge {
         rule: parsed.rule,
         extraRules: parsed.extraRules,
         span: parsed.span,
+        ...(parsed.impact === undefined ? {} : { impact: parsed.impact }),
         raw: rawTail,
         degraded: false,
       };
@@ -398,6 +456,25 @@ export class Judge {
       return degradedResult(`终审异常：${errText(err)}`);
     }
   }
+}
+
+/** 一次响应的正文状态；truncated = 思考 token 占满且没留下正文 */
+type Reply =
+  | { kind: 'ok'; content: string }
+  | { kind: 'truncated'; finishReason: string }
+  | { kind: 'empty'; finishReason: string };
+
+async function readReply(res: Response): Promise<Reply> {
+  const body = asRecord(await res.json());
+  const choices = body?.['choices'];
+  const choice = Array.isArray(choices) ? asRecord(choices[0]) : null;
+  const message = asRecord(choice?.['message']);
+  const contentRaw = message?.['content'];
+  const content = typeof contentRaw === 'string' ? contentRaw : '';
+  const finishReason = typeof choice?.['finish_reason'] === 'string' ? choice['finish_reason'] : '';
+  if (finishReason === 'length' && content.trim().length === 0) return { kind: 'truncated', finishReason };
+  if (content.trim().length === 0) return { kind: 'empty', finishReason };
+  return { kind: 'ok', content };
 }
 
 /** 纯文本走 string；有图才拼数组（空数组会被 OpenAI 兼容端点判 400） */

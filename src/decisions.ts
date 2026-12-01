@@ -18,7 +18,7 @@ import { impactOf } from './guard/level.ts';
  */
 
 /** 库结构版本：改表结构时 +1，并在 openDecisionDb 里写清怎么迁移旧库 */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (
@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS decisions (
   extra_rules     TEXT    NOT NULL,
   severity        INTEGER NOT NULL,
   impact          TEXT,
+  -- 后果级出处（2026-12-01）：model = 终审直接判的，rule = impactOf 兜底算的。
+  -- 不叫 impact_source，那个名字在 effective_cases 视图里表示「人工 / 模型」。
+  impact_from     TEXT,
   confidence      REAL    NOT NULL,
   reason          TEXT    NOT NULL,
   keywords        TEXT    NOT NULL,
@@ -193,6 +196,16 @@ function rowImpact(rec: Partial<ViolationRecord>, severity: number): string | nu
 }
 
 /**
+ * 后果级出处（2026-12-01）：记录里写了 model 就是终审判的，否则一律 rule。
+ * 老记录没有这个字段——那时候的 impact 全是 impactOf 算出来的，所以默认 rule 是对的。
+ * 强度 0 没有 impact，出处也就不写。
+ */
+function rowImpactFrom(rec: Partial<ViolationRecord>, severity: number): string | null {
+  if (severity <= 0) return null;
+  return rec.impactSource === 'model' ? 'model' : 'rule';
+}
+
+/**
  * 库文件默认位置：环境变量 `SYU_DB` 优先（`.env` 里的也算，脚本启动时先 `process.loadEnvFile`），
  * 否则 `<root>/data/db/guard.db`。
  *
@@ -215,6 +228,10 @@ export function openDecisionDb(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
   db.prepare('PRAGMA journal_mode = DELETE').get();
   db.exec(SCHEMA);
+  // 老库补列（2026-12-01）：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+  // 这里显式补，否则在旧库上导入会因为「没有 impact_from 这一列」整批回滚。
+  const cols = db.prepare('PRAGMA table_info(decisions)').all().map((r) => String(r['name']));
+  if (!cols.includes('impact_from')) db.exec('ALTER TABLE decisions ADD COLUMN impact_from TEXT');
   db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
     'schema_version',
     String(SCHEMA_VERSION),
@@ -239,17 +256,18 @@ export type ImportStats = {
 
 const UPSERT_DECISION = `
 INSERT INTO decisions (
-  group_id, message_id, ts, user_id, nickname, channel, rule, extra_rules, severity, impact, confidence,
+  group_id, message_id, ts, user_id, nickname, channel, rule, extra_rules, severity, impact, impact_from, confidence,
   reason, keywords, action, cooled_down, degraded, sampled, sample_roll, sample_rate,
   hint_rule, screen_score, screen_evidence, screen_reason, span, text, imported_at
 ) VALUES (
-  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
   ?, ?, ?, ?, ?, ?, ?, ?,
   ?, ?, ?, ?, ?, ?, ?
 )
 ON CONFLICT(group_id, message_id) DO UPDATE SET
   ts = excluded.ts, user_id = excluded.user_id, nickname = excluded.nickname, channel = excluded.channel,
   rule = excluded.rule, extra_rules = excluded.extra_rules, severity = excluded.severity, impact = excluded.impact,
+  impact_from = excluded.impact_from,
   confidence = excluded.confidence, reason = excluded.reason, keywords = excluded.keywords,
   action = excluded.action, cooled_down = excluded.cooled_down, degraded = excluded.degraded,
   sampled = excluded.sampled, sample_roll = excluded.sample_roll, sample_rate = excluded.sample_rate,
@@ -311,6 +329,7 @@ export function importViolationRecords(
         jsonArr(rec.extraRules),
         severity,
         rowImpact(rec, severity),
+        rowImpactFrom(rec, severity),
         Number(rec.confidence) || 0,
         str(rec.reason),
         jsonArr(rec.keywords),
@@ -519,6 +538,17 @@ export type LabelBatchOptions = {
   size?: number;
   /** 打乱用的种子；同一种子同一批数据抽到的是同一批 */
   seed?: number;
+  /**
+   * 定向配额：给哪一层抽多少条。给了它就不再走「炸群全收 + 其余均分」的老口径，
+   * 只按这里的数字抽（某一层不够就把该层全部收下，不去别层补）。
+   * 用途：第二轮补样只缺伤人档和炸群档时，别再把名额分给已经够多的氛围类。
+   */
+  quotas?: Partial<Record<Impact, number>>;
+  /**
+   * 只抽这些条款（如 ['R4']）。用于补漏报样本：模型判无违规、但条款命中 R4 的那批，
+   * 是「伤人档漏报」最直接的证据，随机抽 none 层抽不到它们。
+   */
+  rules?: string[];
 };
 
 export const DEFAULT_BATCH_SIZE = 300;
@@ -553,15 +583,17 @@ function shuffled<T>(items: readonly T[], rand: () => number): T[] {
 export function pickLabelBatch(db: DatabaseSync, opts: LabelBatchOptions = {}): LabelBatchRow[] {
   const size = Math.max(0, Math.trunc(opts.size ?? DEFAULT_BATCH_SIZE));
   const rand = seededRandom(opts.seed ?? DEFAULT_BATCH_SEED);
+  const rules = opts.rules?.filter((r) => r.trim().length > 0) ?? [];
+  const ruleFilter = rules.length === 0 ? '' : ` AND d.rule IN (${rules.map(() => '?').join(',')})`;
   const rows = db
     .prepare(
       `SELECT d.group_id, d.message_id, d.ts, d.user_id, d.nickname, d.channel, d.rule, d.severity,
               d.confidence, d.reason, d.sampled, d.text, COALESCE(d.impact, 'none') AS impact
        FROM decisions d
        LEFT JOIN labels l ON l.group_id = d.group_id AND l.message_id = d.message_id
-       WHERE l.message_id IS NULL`,
+       WHERE l.message_id IS NULL${ruleFilter}`,
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(...rules) as Array<Record<string, unknown>>;
 
   const pools: Record<Impact, LabelBatchRow[]> = { groupRisk: [], harm: [], atmosphere: [], none: [] };
   for (const r of rows) {
@@ -582,6 +614,17 @@ export function pickLabelBatch(db: DatabaseSync, opts: LabelBatchOptions = {}): 
       text: String(r['text']),
     };
     (pools[impact] ?? pools.none).push(item);
+  }
+
+  // 定向配额优先：只抽点名的层，不补位
+  if (opts.quotas !== undefined) {
+    const out: LabelBatchRow[] = [];
+    for (const k of ['groupRisk', 'harm', 'atmosphere', 'none'] as Impact[]) {
+      const want = Math.max(0, Math.trunc(opts.quotas[k] ?? 0));
+      if (want === 0) continue;
+      out.push(...shuffled(pools[k], rand).slice(0, Math.min(want, pools[k].length)));
+    }
+    return shuffled(out, rand);
   }
 
   const picked: LabelBatchRow[] = shuffled(pools.groupRisk, rand);

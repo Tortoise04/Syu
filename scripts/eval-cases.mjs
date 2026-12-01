@@ -15,9 +15,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Judge } from '../src/guard/judge.ts';
 import { resolveCaseIndexDir } from '../src/guard/cases.ts';
+import { impactOf } from '../src/guard/level.ts';
+import { openDecisionDb, resolveDbPath } from '../src/decisions.ts';
 
 const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 const DATA = path.join(ROOT, 'data');
+
+// .env 里的 SYU_DB / SYU_CASE_INDEX 也要生效（loadEnvFile 只补未设置的键）。
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // 没有 .env：只用进程环境变量
+}
 
 function arg(name, fallback) {
   const hit = process.argv.slice(2).find((a) => a.startsWith('--' + name + '='));
@@ -28,6 +37,9 @@ const N = Number(arg('n', '150')) || 150;
 const SEED = Number(arg('seed', '1')) || 1;
 const CONC = Math.max(1, Number(arg('concurrency', '4')) || 4);
 const OUT = arg('out', 'D:/Syu/samples/eval-cases.json');
+// --from-labels：不从 violations.jsonl 随机抽，改成用库里已人工标注的那批判定，
+// 这样 A/B 的结果能直接对照人工结论算「改对 / 改错」，而不是只能说「变了多少」。
+const FROM_LABELS = process.argv.includes('--from-labels');
 
 // ---------------------------------------------------------------- 配置
 function readEnv(file) {
@@ -104,12 +116,43 @@ function take(list, k) {
 }
 
 // 正例:负例 ≈ 2:1，贴近库里 1334:771 的真实比例
-const nPos = Math.min(pos.length, Math.round((N * 2) / 3));
-const nNeg = Math.min(neg.length, N - nPos);
-const sample = [...take(pos, nPos), ...take(neg, nNeg)];
-console.log(
-  `抽取 ${sample.length} 条（正例 ${nPos}/${pos.length}，负例 ${nNeg}/${neg.length}），seed=${SEED}`,
-);
+let sample;
+if (FROM_LABELS) {
+  const db = openDecisionDb(resolveDbPath(ROOT));
+  const rows = db
+    .prepare(
+      `SELECT d.group_id, d.message_id, d.text, d.rule, d.severity, d.confidence,
+              d.channel, d.user_id, d.nickname, d.impact, l.verdict AS truth
+         FROM decisions d
+         JOIN labels l ON l.group_id = d.group_id AND l.message_id = d.message_id
+        WHERE length(trim(d.text)) > 0
+        ORDER BY l.labeled_at, d.ts`,
+    )
+    .all();
+  db.close();
+  sample = rows.slice(0, N).map((r, i) => ({
+    id: i + 1,
+    text: r.text,
+    rule: r.rule,
+    severity: r.severity,
+    confidence: r.confidence,
+    channel: r.channel,
+    groupId: r.group_id,
+    userId: r.user_id,
+    nickname: r.nickname,
+    truth: r.truth,
+  }));
+  const tally = {};
+  for (const it of sample) tally[it.truth] = (tally[it.truth] ?? 0) + 1;
+  console.log(`从库读人工标注 ${sample.length} 条（真值分布 ${JSON.stringify(tally)}）`);
+} else {
+  const nPos = Math.min(pos.length, Math.round((N * 2) / 3));
+  const nNeg = Math.min(neg.length, N - nPos);
+  sample = [...take(pos, nPos), ...take(neg, nNeg)];
+  console.log(
+    `抽取 ${sample.length} 条（正例 ${nPos}/${pos.length}，负例 ${nNeg}/${neg.length}），seed=${SEED}`,
+  );
+}
 console.log(`两组各调用 ${sample.length} 次终审，合计 ${sample.length * 2} 次\n`);
 
 // ---------------------------------------------------------------- 两次终审
@@ -168,6 +211,12 @@ function strip(r) {
     rule: r.rule,
     reason: r.reason,
     degraded: r.degraded,
+    // 后果级（2026-12-01）：读判定结果里的，不再用 impactOf 重算——重算测的是旧口径，
+    // 与线上真正会触发通知的那个值不是一回事。缺了就按兜底算，与 pipeline 一致。
+    impact: r.impact ?? impactOf({ rule: r.rule, severity: r.severity }),
+    // JudgeResult 没有 impactSource（那是 pipeline 才加的），所以这里按「模型给没给」反推：
+    // 有 = model，没有 = 走了兜底。写死 'rule' 会把「模型判的」全记成规则算的，统计直接错。
+    impactSource: r.impact === undefined ? 'rule' : 'model',
   };
 }
 
@@ -227,6 +276,37 @@ if (flipList.length > 0) {
   console.log('\n翻转明细（前 20 条，需人工判断哪个对）：');
   for (const f of flipList.slice(0, 20)) {
     console.log(`  ${f.delta} 「${f.text.slice(0, 40)}」 ${f.before} → ${f.after}`);
+  }
+}
+
+// ---------------------------------------------------------------- 对照人工真值（仅 --from-labels）
+if (FROM_LABELS) {
+  const withTruth = ok.filter((r) => typeof r.item.truth === 'string');
+  const hitA = withTruth.filter((r) => r.before.impact === r.item.truth).length;
+  const hitB = withTruth.filter((r) => r.after.impact === r.item.truth).length;
+  const p = (a, b) => (b === 0 ? '—' : `${((a / b) * 100).toFixed(1)}%`);
+  console.log(`\n对照人工结论（${withTruth.length} 条）：`);
+  console.log(`  A 组（无判例）后果级命中 ${hitA} 条（${p(hitA, withTruth.length)}）`);
+  console.log(`  B 组（带判例）后果级命中 ${hitB} 条（${p(hitB, withTruth.length)}）`);
+
+  const bothRight = withTruth.filter((r) => r.before.impact === r.item.truth && r.after.impact === r.item.truth).length;
+  const fix = withTruth.filter((r) => r.before.impact !== r.item.truth && r.after.impact === r.item.truth).length;
+  const broke = withTruth.filter((r) => r.before.impact === r.item.truth && r.after.impact !== r.item.truth).length;
+  const bothWrong = withTruth.filter((r) => r.before.impact !== r.item.truth && r.after.impact !== r.item.truth).length;
+  console.log(`  都对 ${bothRight} / 改对 ${fix} / 改错 ${broke} / 都错 ${bothWrong}`);
+  console.log(`  净收益 ${fix - broke > 0 ? '+' : ''}${fix - broke} 条`);
+
+  const byTruth = {};
+  for (const r of withTruth) {
+    const k = r.item.truth;
+    byTruth[k] ??= { n: 0, a: 0, b: 0 };
+    byTruth[k].n += 1;
+    if (r.before.impact === k) byTruth[k].a += 1;
+    if (r.after.impact === k) byTruth[k].b += 1;
+  }
+  console.log('  按真值分组的命中率：');
+  for (const [k, v] of Object.entries(byTruth)) {
+    console.log(`    ${k.padEnd(11)} ${String(v.n).padStart(3)} 条  A ${p(v.a, v.n)}  B ${p(v.b, v.n)}`);
   }
 }
 

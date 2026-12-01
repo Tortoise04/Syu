@@ -317,7 +317,7 @@ function actionFor(
     } else if (owners.length > 0) {
       // 2026-11-27：只有炸群级发证据私聊（延续 2026-11-18「非秒杀级不私聊」）；其余只记录
       log.info(
-        `[action] 群${groupId} 消息${target.messageId} 后果级「${IMPACT_TITLES[impactOf(decision)]}」（${decision.rule} 档${decision.severity}），不发证据私聊`,
+        `[action] 群${groupId} 消息${target.messageId} 后果级「${IMPACT_TITLES[decision.impact ?? impactOf(decision)]}」（${decision.rule} 档${decision.severity}），不发证据私聊`,
       );
     } else {
       // 配置层已经强制要求 OWNER_QQ，走到这里说明上层没传：只留群内警示，不猜收件人

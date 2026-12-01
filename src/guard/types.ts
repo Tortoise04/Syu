@@ -26,10 +26,21 @@ export type Severity = 0 | 1 | 2 | 3;
 
 /**
  * 后果级（2026-11-27 用户拍板「命名用后果」，不按罪名）。
- * 判定只回答「发生了什么」：由条款 + 强度算出（level.ts 的 impactOf），
- * 要不要通知由 guard.policy 决定，两件事分开。
+ * 判定只回答「发生了什么」；要不要通知由 guard.policy 决定，两件事分开。
+ *
+ * 2026-12-01 起改由终审直接判（方案 §21）：400 条人工标注里，按条款 + 强度算出来的
+ * 后果级只有 26.8% 与人工一致——同一句「我艹死你」两条都判 3 档，一条该算氛围、
+ * 一条该算伤人，纯函数物理上分不开。条款只作兜底。
  */
 export type Impact = 'none' | 'atmosphere' | 'harm' | 'groupRisk';
+
+/**
+ * 这个后果级是谁定的（2026-12-01）：
+ * - model：终审在结论里直接给的，主路径。
+ * - rule：模型没给 / 解析失败 / 判定降级时，由 level.ts 的 impactOf(rule, severity) 兜底算的。
+ * 不写进记录就没法把「模型判的」与「规则算的」分开统计，评测会混。
+ */
+export type ImpactSource = 'model' | 'rule';
 
 /** 为什么送审。冷却只压 action，不压送审；预算才压一切（举报除外） */
 export type Channel = 'keyword' | 'link' | 'screen' | 'gated' | 'report' | 'sample';
@@ -101,6 +112,11 @@ export interface JudgeResult {
   raw?: string;
   /** true = 没拿到有效终审（网络/超时/非 JSON/预算），按「只记录不动手」处理 */
   degraded: boolean;
+  /**
+   * 后果级（2026-12-01）：终审直接判。没给 = 走 level.ts 的 impactOf 兜底，
+   * 不能把「模型说有」和「模型没说」混成同一个值。
+   */
+  impact?: Impact;
   /** 同一判定里额外命中的条款，写进同一条记录 */
   extraRules?: RuleId[];
   /** 导致判定的最短原话片段（云端拆词，2026-11-02）：举报受理后据它补词表 */
@@ -124,8 +140,10 @@ export interface Decision {
   degraded: boolean;
   /** 被冷却拦住、只记录没动作 */
   cooledDown: boolean;
-  /** 后果级：none / atmosphere 氛围 / harm 伤人 / groupRisk 炸群（按条款 + 强度算，见 level.ts） */
+  /** 后果级：none / atmosphere 氛围 / harm 伤人 / groupRisk 炸群（终审直判，兜底见 level.ts） */
   impact: Impact;
+  /** 这个 impact 是模型判的还是规则兜底算的（2026-12-01） */
+  impactSource: ImpactSource;
 }
 
 /** violations.jsonl 一行一条，判 0 级的也写 */
@@ -147,6 +165,11 @@ export interface ViolationRecord {
    * 老记录没有它，读的时候按缺省处理。
    */
   impact?: Impact;
+  /**
+   * 后果级出处（2026-12-01）：model = 终审判的，rule = impactOf 兜底算的。
+   * 老记录没有这个字段，一律视为 rule —— 那时候确实全是算出来的。
+   */
+  impactSource?: ImpactSource;
   confidence: number;
   reason: string;
   keywords: string[];

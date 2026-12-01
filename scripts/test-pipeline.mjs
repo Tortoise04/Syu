@@ -714,6 +714,38 @@ await test('22) impact 随判定落记录：R4 2 档=伤人、R3 3 档=炸群、
   const rd = await handleMessage(groupMsg({ text: '肢解' }), d.h.ctx, d.h.deps);
   assert.equal(rd.decision.impact, 'none', '判 0 档就是无违规');
   assert.equal('impact' in rd.record, false, '强度 0 不写 impact，老读法不受影响');
+
+  // 2026-12-01：后果级改由终审直判，判不了才兜底——出处要落进记录，否则评测会把两批混着算
+  const e = await fresh();
+  e.h.nextJudge = () => ({ ...ok(3, 0.9, 'R3'), impact: 'atmosphere' });
+  const re = await handleMessage(groupMsg({ text: '肢解' }), e.h.ctx, e.h.deps);
+  assert.equal(re.decision.impact, 'atmosphere', '模型说只是互骂，就按氛围，哪怕 3 档');
+  assert.equal(re.decision.impactSource, 'model');
+  assert.equal(re.record.impact, 'atmosphere');
+  assert.equal(re.record.impactSource, 'model', '记录里要能看出这是模型判的');
+
+  const f = await fresh();
+  f.h.nextJudge = () => ok(3, 0.9, 'R3');
+  const rf = await handleMessage(groupMsg({ text: '肢解' }), f.h.ctx, f.h.deps);
+  assert.equal(rf.decision.impactSource, 'rule', '模型没给 impact 就走兜底，并标明出处');
+
+  const g = await fresh();
+  g.h.nextJudge = () => ({ ...ok(2, 0.9, 'R4'), impact: 'none' });
+  const rg = await handleMessage(groupMsg({ text: '肢解' }), g.h.ctx, g.h.deps);
+  assert.equal(rg.decision.impact, 'harm', '判了违规却说无后果 = 自相矛盾，按兜底算');
+
+  const h2 = await fresh();
+  h2.h.nextJudge = () => ({ ...ok(3, 0.9, 'R11'), impact: 'groupRisk' });
+  const rh = await handleMessage(groupMsg({ text: '肢解' }), h2.h.ctx, h2.h.deps);
+  h2.h.nextJudge = () => ({ ...ok(3, 0.9, 'R11'), impact: 'groupRisk' });
+  assert.equal(rh.decision.impact, 'groupRisk');
+
+  // 代码把档位降到 0（R11 游戏语境）时，后果级必须一起归 0，否则会拿模型的炸群去叫醒主人
+  const i = await fresh();
+  i.h.nextJudge = () => ({ ...ok(3, 0.9, 'R11'), impact: 'groupRisk' });
+  const ri = await handleMessage(groupMsg({ text: 'box发来 帮我看看配队' }), i.h.ctx, i.h.deps);
+  assert.equal(ri.decision.severity, 0, '游戏语境把档位降到 0');
+  assert.equal(ri.decision.impact, 'none', '档位归 0 就不可能有后果');
 });
 
 await test('23) R11 判 0 档且置信 0.9：记录照写，但按新口径不通知（旧口径会报秒杀）', async () => {

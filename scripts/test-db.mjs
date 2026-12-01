@@ -69,7 +69,7 @@ const E = row({ messageId: 5, channel: 'keyword', confidence: 0, reason: '允许
 const F = row({ messageId: 6, sampled: true, degraded: true, confidence: 0, rule: 'OTHER', reason: '预算耗尽' }); // 降级
 const G = row({ messageId: 7, channel: 'gated', confidence: 0.5, hintRule: 'R3', reason: '本地确认 clean' }); // 本地确认
 const H = row({ messageId: 8, confidence: 0, reason: '纯图片消息' }); // 纯图片
-const I = row({ messageId: 9, sampled: true, severity: 1, rule: 'R3', action: 'remind', impact: 'atmosphere' }); // 新记录自带 impact
+const I = row({ messageId: 9, sampled: true, severity: 1, rule: 'R3', action: 'remind', impact: 'atmosphere', impactSource: 'model' }); // 新记录自带 impact 与出处
 const J = row({ messageId: 10, sampled: true, severity: 3, rule: 'R3', action: 'escalate' }); // 旧记录：回填
 const K = row({ messageId: 11, sampled: true, severity: 3, rule: 'REDLINE', action: 'escalate' });
 const CLOUD = [A, B, D, I, J, K];
@@ -121,7 +121,14 @@ await test('2) 导入：有结论的 6 条进库，其余按原因跳过；后�
   assert.equal(effective(db, 1).kind, 'neg', '判 0 的是负例');
   assert.equal(effective(db, 2).kind, 'pos');
   assert.equal(effective(db, 1).impact_source, 'model');
-  assert.equal(JSON.parse(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value), 1);
+  assert.equal(one(db, 2).impact_from, 'rule', '记录里没有 impactSource → 按规则兜底算的');
+  assert.equal(one(db, 9).impact_from, 'model', '记录里写了 impactSource=model 就照写');
+  assert.equal(one(db, 1).impact_from, null, '强度 0 没有后果级，也就没有出处');
+  assert.equal(
+    JSON.parse(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value),
+    2,
+    'schema v2：decisions 多了 impact_from',
+  );
 });
 
 // ------------------------------------------------------------- 2b 入库后的文本
