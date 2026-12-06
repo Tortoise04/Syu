@@ -104,8 +104,9 @@ pipeline.handleMessage()
 ```
 index ─→ config, state, onebot, guard/pipeline, collect, inbox, console?（否）
 guard/pipeline ─→ rules, screen, judge, action, level, sample, record, sent, learn, silentSex, types
-console/server ─→ state(只读 snapshot), config, procs, envFile, watchdog, qrArchive
+console/server ─→ state(只读 snapshot), config, procs, envFile, watchdog, qrArchive, stats（看板）
 scripts/build-db.mjs、labels.mjs ─→ decisions ─→ guard/level（impactOf）、types   ← 运行时没人 import decisions
+scripts/stats.mjs ─→ stats ─→ embedJson   ← console/server 也用 stats；守卫进程（index）不 import 它
 ```
 
 `console` 不 import 任何 `guard` 模块——管理面看不到判定实现，只能读状态文件与日志。这条边界是刻意的：控制台改不了一条判定的结果。另一条反向的边界：`decisions.ts`（判定库）只被离线脚本 import，运行时的任何模块都不依赖它——第一版刻意不让库进热路径。
@@ -251,6 +252,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/`、`/index.html` | 单页控制台（`no-store`，读 `ui.html`） |
+| GET | `/stats`（可带 `?from=YYYY-MM-DD&to=YYYY-MM-DD`） | 判定看板：读 `violations.jsonl` / `sent.jsonl` 现算约 1 秒，页面含违规原文，仅本机；源文件没变时复用上次结果 |
 | GET | `/api/state` `/api/groups` `/api/config` `/api/params` | 状态、群列表、配置、可调参数 |
 | GET | `/api/messages` `/api/conversations` `/api/feed` | 消息、会话、动态流 |
 | GET | `/api/qrcode` `/api/logs` | 二维码、日志尾 |
@@ -277,6 +279,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `data/<YYYYMMDD>.jsonl`（`collect`） | 原始事件长什么样（含原文与群号，仅服务器本地） |
 | 判定库（`SYU_DB`） | 历史上有结论的判定查得动：按条款 / 强度 / 后果级 / 人筛选；人工结论在 `labels`，`effective_cases` 是两者合一 |
 | 判例索引（`SYU_CASE_INDEX`） | 终审当时能参照哪些历史判例：`cases.jsonl` 每行带群号 / 消息ID / 时间戳，可回溯 |
+| 看板（`node scripts/stats.mjs` → `data/stats/看板.html`） | 某段时间判了什么：正常放行 / 可疑 / 送审各档 / 漏审五小类，按日 / 周 / 月汇总，点开看漏审与违规明细 |
 
 启动日志一次性打全当前姿态：dryRun 开关、守卫群数、抽样率、采集开关、`#test` 运维名单、收件箱、条款封顶、通知策略、按群定向接收人、热加载状态。出问题先看这一屏。
 
@@ -298,6 +301,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | `scripts/test-case-inject.mjs` | 判例段真的进 prompt；不传索引时零变化；索引缺失时静默退化 | 3 项全过 |
 | `scripts/test-db.mjs` | 导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 | 13 条全过 |
 | `scripts/test-annotate.mjs` | 标注页：内嵌 JSON 可解析、`</script>` 转义、按钮文案 | 6 条全过 |
+| `scripts/test-stats.mjs` | 看板统计：分类互斥且相加等于记录数、漏审五小类、预算拦截来源、日周月相加一致、内嵌数据可解析、表头表体列数相等、控制台生成函数的缓存与日期参数 | 14 条全过 |
 
 已知失败（唯一一条）：`test-learn` 第 3 项"当日上限"。夹具把 20 条审计行的时间戳写成固定值 `2026-11-02T09:40:00+08:00`（脚本第 31 行 `TS`），而 `recordLearned()` 只统计 `localDate(now)` 当天的审计行（`learn.ts` 第 153/192 行），跨天后当天计数为 0，于是"应该被上限拦住"的那次收词仍然成功，断言失败。这是夹具与时间耦合，不是学词逻辑缺陷。修法：夹具时间戳改用当天，或断言传 `now` 覆盖。
 

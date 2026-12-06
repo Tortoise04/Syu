@@ -12,6 +12,8 @@
     "console": "node src/console/server.ts",
     "dev": "node --watch src/index.ts",
     "check": "tsc --noEmit",
+    "stats": "node scripts/stats.mjs",
+    "test:stats": "node scripts/test-stats.mjs",
     "test:action": "node scripts/test-action.mjs",
     "test:learn": "node scripts/test-learn.mjs"
   },

@@ -108,6 +108,7 @@ src/
 | `data/sent.jsonl` | 实际发出的内容（便于核对机器人说了什么） | 否 |
 | 判定库（SQLite） | 有结论的判定 + 人工标签 + 生效判例视图；`node scripts/build-db.mjs` 离线导入，运行时不读写。路径默认 `data/db/guard.db`，`SYU_DB` 可改（含原文，服务器建议指到共享目录外） | 否 |
 | 判例索引目录 | `cases.jsonl` + `bm25.json`，`node scripts/build-case-index.mjs` 从判定库的 `effective_cases` 生成。默认 `<dataDir>/case-index`，`SYU_CASE_INDEX` 可改 | 否 |
+| `data/stats/看板.html` | 判定看板：按日 / 周 / 月看可疑、送审、各档、漏审（分五小类），点开看漏审与违规明细。控制台顶部「统计看板」按钮（`/stats`）现算现给；`node scripts/stats.mjs` 可另存成文件。含违规原文 | 否 |
 | `data/learned-keywords.json` / `.jsonl` | 学到的词与审计流水 | 否 |
 | `data/console/bot.log`、`data/napcat.log` | 运行日志 | 否 |
 | `data/<YYYYMMDD>.jsonl` | 原始事件流（`collect.enabled=true` 时） | 否 |
@@ -150,6 +151,7 @@ cp config.example.json config.json      # 填词表、端点、阈值（真实�
 npm run check                           # tsc --noEmit，应为 0 错
 npm start                               # 起守卫机器人
 npm run console                         # 另一个终端：控制台 http://127.0.0.1:8789
+npm run stats                           # 只读判定记录，生成看板 data/stats/看板.html（可用 --from= --to= 限定日期）；控制台顶部「统计看板」按钮打开的是同一页
 ```
 
 ## 脚本与测试
@@ -172,6 +174,8 @@ npm run console                         # 另一个终端：控制台 http://127
 | `node scripts/test-annotate.mjs` | 标注页：内嵌 JSON 可解析回来、`</script>` 转义、按钮文案 |
 | `node scripts/labels.mjs` | 人工标签：`stats` / `set <群号> <消息ID> <结论> [备注]` / `import-csv <csv>` / `list` |
 | `node scripts/test-db.mjs` | 判定库：导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 |
+| `node scripts/stats.mjs` | 判定看板：只读 `violations.jsonl` / `sent.jsonl`，按日 / 周 / 月汇总正常放行、可疑、送审、各档与漏审五小类，生成单文件看板（`--from=` / `--to=` / `--out=`）。控制台的 `/stats` 用的是同一套口径（`src/stats.ts`） |
+| `node scripts/test-stats.mjs` | 看板统计：每条记录只落一类且相加等于记录数、漏审五小类、预算拦截来源、日周月相加一致、页面内嵌数据可解析、控制台生成函数的缓存 |
 
 本机实测（2026-11-27，Node v24.19.0）：
 

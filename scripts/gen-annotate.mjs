@@ -12,6 +12,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseCsv } from '../src/decisions.ts';
+// 数据嵌页面的转义只有一份（2026-12-06 起判定看板也用），放在 src/embedJson.ts；这里原样转出，调用方不用改
+import { embedJson } from '../src/embedJson.ts';
+
+export { embedJson };
 
 const TEMPLATE = fileURLToPath(new URL('./annotate-page.html', import.meta.url));
 const DATA_OPEN = '<script id="data" type="application/json">';
@@ -47,14 +51,6 @@ export function itemsFromCsv(csvText, source) {
     imp: c.imp >= 0 ? r[c.imp].trim() : '',
   }));
   return { generatedAt: new Date().toISOString(), source, items };
-}
-
-/** 数据放进 <script> 里要防两件事：`</script>` 提前结束标签，U+2028/2029 在旧的 JS 解析里是换行 */
-export function embedJson(value) {
-  return JSON.stringify(value)
-    .replace(/</g, '\\u003c')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029');
 }
 
 export function buildAnnotatePage(csvText, source, templateHtml) {

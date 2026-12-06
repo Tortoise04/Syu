@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>守卫判定看板</title>
+<style>
+  :root {
+    --ink: #1f2328; --muted: #656d76; --line: #d0d7de; --bg: #f6f8fa; --card: #ffffff;
+    --susp: #d97706; --miss: #dc2626; --viol: #7f1d1d; --ok: #1a7f37; --link: #0969da;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; background: var(--bg); color: var(--ink);
+         font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  h3 { font-size: 14px; margin: 14px 0 6px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  header, section { max-width: 1400px; margin: 0 auto 18px; }
+  nav button { margin-right: 6px; padding: 4px 14px; border: 1px solid var(--line); border-radius: 6px;
+               background: var(--card); cursor: pointer; font: inherit; }
+  nav button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .kpis { display: flex; flex-wrap: wrap; gap: 10px; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; min-width: 118px; }
+  .kpi b { display: block; font-size: 20px; font-weight: 600; }
+  .kpi.susp b { color: var(--susp); } .kpi.miss b { color: var(--miss); } .kpi.viol b { color: var(--viol); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; white-space: nowrap; width: 100%; }
+  th, td { padding: 5px 9px; border-bottom: 1px solid var(--line); text-align: right; font-variant-numeric: tabular-nums; }
+  th { background: #eaeef2; font-weight: 600; position: sticky; top: 0; }
+  th:first-child, td:first-child { text-align: left; }
+  thead tr.group th { text-align: center; border-bottom: 1px solid var(--line); }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #f3f6f8; }
+  tbody tr.on { background: #ddf4ff; }
+  td.susp { color: var(--susp); } td.miss { color: var(--miss); } td.viol { color: var(--viol); }
+  .legend span { display: inline-block; margin-right: 14px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; margin-right: 5px; vertical-align: -1px; }
+  .item { border-top: 1px solid var(--line); padding: 8px 0; }
+  .item .meta { color: var(--muted); font-size: 12px; }
+  .item .text { margin: 2px 0; }
+  .item .why { color: var(--muted); font-size: 12px; }
+  .tag { display: inline-block; padding: 0 6px; margin-right: 4px; border-radius: 4px; background: #eaeef2; color: var(--ink); font-size: 12px; }
+  .tag.miss { background: #ffebe9; color: var(--miss); }
+  .tag.viol { background: #ffebe9; color: var(--viol); }
+  .tag.s3 { background: var(--viol); color: #fff; } .tag.s2 { background: #cf222e; color: #fff; } .tag.s1 { background: #ffa198; color: #222; }
+  dl { margin: 0; } dt { font-weight: 600; margin-top: 6px; } dd { margin: 0 0 2px 0; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>守卫判定看板</h1>
+  <p id="meta" class="muted"></p>
+  <nav id="views">
+    <button data-view="day" class="on">按日</button>
+    <button data-view="week">按周</button>
+    <button data-view="month">按月</button>
+  </nav>
+</header>
+
+<section>
+  <div id="kpiTitle"><h2 id="kpiHeading"></h2></div>
+  <div id="kpi" class="kpis"></div>
+</section>
+
+<section class="card">
+  <h2>逐日趋势</h2>
+  <div class="scroll"><div id="chart"></div></div>
+  <p class="muted legend">
+    <span><i style="background:#d97706"></i>可疑（粗筛标了要看）</span>
+    <span><i style="background:#dc2626"></i>漏审（没有人给出结论）</span>
+    <span><i style="background:#7f1d1d"></i>违规（判 1 / 2 / 3 档）</span>
+  </p>
+</section>
+
+<section class="card">
+  <h2 id="tableHeading"></h2>
+  <div class="scroll"><table id="table"></table></div>
+  <p class="muted">点一行，下方显示这段时间的漏审与违规明细。正常放行与判无违规的送审记录数量大，不列明细。</p>
+</section>
+
+<section class="card">
+  <h2 id="detailHeading">明细</h2>
+  <div id="detail"><p class="muted">还没有选择时间段。</p></div>
+</section>
+
+<section class="card">
+  <h2>口径</h2>
+  <dl id="rules"></dl>
+</section>
+
+<script id="data" type="application/json">{}</script>
+<script>
+(function () {
+  var DATA = JSON.parse(document.getElementById('data').textContent);
+  var L = DATA.labels;
+  var view = 'day';
+  var selected = null;
+
+  // 口径说明用的两张对照表：必须先定义，下面「口径」一节就要用
+  // 每类漏审一句解释
+  var MISS_NOTE = {
+    notSampled: '粗筛说可疑，但按抽样率没有抽中，没有送云。',
+    budget: '要送云时当日预算已用完（每日或单群上限），没有送。被拦前走到哪一步，见下面「预算拦下的来源」。',
+    gatedTimeout: '命中需要本地确认的词，但带思考的本地确认超时或报错，没有结论。',
+    screenTimeout: '本地粗筛超时或报错，又没有抽中复检，等于这条没人看过。',
+    judgeFailed: '送了云端，但终审超时、报错、被截断或返回格式不对，没有拿到结论。',
+  };
+  var ORIGIN_NOTE = {
+    keyword: '命中必判词（关键词 / 链接），取预算时被拦。',
+    gated: '带思考的本地确认说可疑，取预算时被拦。',
+    screenSuspicious: '粗筛说可疑，抽中后取预算时被拦。',
+    screenClean: '粗筛说干净但被抽中复核，取预算时被拦。',
+    screenUnknown: '粗筛没判成，抽中复检时取预算被拦。',
+  };
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function num(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+  function pct(a, b) { return b ? (100 * a / b).toFixed(1) + '%' : '—'; }
+  function viol(c) { return c.judged[1] + c.judged[2] + c.judged[3]; }
+  function rangeText() {
+    if (DATA.from || DATA.to) return '范围 ' + (DATA.from || '开头') + ' → ' + (DATA.to || '结尾');
+    return DATA.range.first + ' → ' + DATA.range.last;
+  }
+
+  document.getElementById('meta').textContent =
+    '数据：判定记录 ' + num(DATA.total) + ' 行，' + rangeText() + '；生成于 ' +
+    new Date(DATA.generatedAt).toLocaleString('zh-CN') + '。';
+  // 有记录分不进任何一类时在顶上说明，不藏着
+  if (DATA.unknown && DATA.unknown.length) {
+    var warn = el('p', 'muted');
+    var n = DATA.unknown.reduce(function (s, x) { return s + x[1]; }, 0);
+    warn.textContent = '注意：有 ' + n + ' 条记录分不进任何一类（未计入下表），理由开头：' +
+      DATA.unknown.slice(0, 3).map(function (x) { return '「' + x[0] + '」×' + x[1]; }).join('、') + '。';
+    warn.style.color = '#cf222e';
+    document.getElementById('meta').appendChild(warn);
+  }
+
+  var dl = document.getElementById('rules');
+  function note(term, text) { dl.appendChild(el('dt', null, term)); dl.appendChild(el('dd', null, text)); }
+  note('正常放行', '粗筛判干净、纯图片、本地确认判干净、只记录词的消息。只记了一行，没有人再去看。');
+  note('可疑', '本地粗筛标了「要看」的消息：含送审的、没抽中的、可疑后被预算拦下的。');
+  note('送审', '送到云端并拿到结论的条数，含关键词、链接、举报、本地确认、粗筛各路来源。');
+  note('无违规 / 1 / 2 / 3 档', '云端终审的结论。1 / 2 / 3 档合起来是「违规」。');
+  note('漏审', '该看但没有人给出结论的消息，分五小类：');
+  Object.keys(L.miss).forEach(function (k) { note('　' + L.miss[k], MISS_NOTE[k]); });
+  note('预算拦下的来源', '「预算用完被拦」按被拦前走到哪一步再分：');
+  Object.keys(ORIGIN_NOTE).forEach(function (k) { note('　' + L.origin[k], ORIGIN_NOTE[k]); });
+  note('粗筛超时', '本地粗筛没给出结论（超时 / 报错）的条数，含之后抽中复检送审的。');  note('白送率', '送审后判无违规的条数 ÷ 送审条数。越高，说明可疑标得越宽。');
+  note('通知', '实际发给主人的私聊条数（炸群级证据等），取自发出记录，发送失败的除外。');
+  note('周', '从周一起算。');
+
+  var VIEW_NAME = { day: '日', week: '周', month: '月' };
+  var rows = function () { return DATA.periods[view]; };
+  function rowOf(key) {
+    for (var i = 0; i < rows().length; i++) if (rows()[i].key === key) return rows()[i];
+    return rows()[0];
+  }
+  // 一段时间（周 / 月）覆盖哪些天
+  function daysOf(key) {
+    if (view === 'day') return [key];
+    if (view === 'week') return DATA.periods.day.filter(function (r) { return weekOf(r.key) === key; }).map(function (r) { return r.key; });
+    return DATA.periods.day.filter(function (r) { return r.key.slice(0, 7) === key; }).map(function (r) { return r.key; });
+  }
+  function weekOf(day) {
+    var p = day.split('-'), t = Date.UTC(+p[0], +p[1] - 1, +p[2]);
+    var dow = (new Date(t).getUTCDay() + 6) % 7;
+    return new Date(t - dow * 86400000).toISOString().slice(0, 10);
+  }
+
+  function renderKpi() {
+    var r = rowOf(selected);
+    document.getElementById('kpiHeading').textContent = (selected || r.label) + '　' + r.label;
+    var host = document.getElementById('kpi');
+    host.textContent = '';
+    var white = pct(r.judged[0], r.sent);
+    var cards = [
+      ['', '记录', r.records, ''],
+      ['', '正常放行', r.pass, ''],
+      ['susp', '可疑', r.suspicious, '占记录 ' + pct(r.suspicious, r.records)],
+      ['', '送审', r.sent, '白送率 ' + white],
+      ['viol', '违规', viol(r), '1 档 ' + r.judged[1] + ' · 2 档 ' + r.judged[2] + ' · 3 档 ' + r.judged[3]],
+      ['miss', '漏审', r.miss, '粗筛超时 ' + num(r.screenUnknown) + ' 条'],
+      ['', '通知', r.notify, '私聊条数'],
+    ];
+    cards.forEach(function (c) {
+      var box = el('div', 'kpi' + (c[0] ? ' ' + c[0] : ''));
+      box.appendChild(el('b', null, num(c[2])));
+      box.appendChild(el('span', null, c[1]));
+      if (c[3]) box.appendChild(el('div', 'muted', c[3]));
+      host.appendChild(box);
+    });
+  }
+
+  function renderChart() {
+    var host = document.getElementById('chart');
+    host.textContent = '';
+    var days = DATA.periods.day.slice().reverse();
+    if (days.length === 0) { host.appendChild(el('p', 'muted', '这段时间没有记录。')); return; }
+    var step = days.length > 90 ? 7 : 13, bw = Math.max(2, Math.floor(step * 0.26));
+    var W = days.length * step + 50, H = 180, top = 10, base = H - 24;
+    var max = 1;
+    days.forEach(function (d) { max = Math.max(max, d.suspicious, d.miss, viol(d)); });
+    var y = function (v) { return base - (base - top) * v / max; };
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', W); svg.setAttribute('height', H);
+    function line(x1, y1, x2, y2, stroke) {
+      var l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      l.setAttribute('x1', x1); l.setAttribute('y1', y1); l.setAttribute('x2', x2); l.setAttribute('y2', y2);
+      l.setAttribute('stroke', stroke); l.setAttribute('stroke-width', 1);
+      svg.appendChild(l);
+    }
+    function text(x, yy, s, anchor) {
+      var t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      t.setAttribute('x', x); t.setAttribute('y', yy); t.setAttribute('font-size', 10); t.setAttribute('fill', '#656d76');
+      if (anchor) t.setAttribute('text-anchor', anchor);
+      t.textContent = s; svg.appendChild(t);
+    }
+    line(40, base, W - 4, base, '#d0d7de');
+    line(40, top, 40, base, '#d0d7de');
+    text(36, top + 4, String(max), 'end');
+    text(36, base, '0', 'end');
+    days.forEach(function (d, i) {
+      var x = 44 + i * step;
+      function bar(v, color, dx) {
+        if (!v) return;
+        var r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        r.setAttribute('x', x + dx); r.setAttribute('y', y(v)); r.setAttribute('width', bw); r.setAttribute('height', base - y(v));
+        r.setAttribute('fill', color);
+        var ti = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+        ti.textContent = d.key + '：' + num(v);
+        r.appendChild(ti); svg.appendChild(r);
+      }
+      bar(d.suspicious, '#d97706', 0);
+      bar(d.miss, '#dc2626', bw + 1);
+      bar(viol(d), '#7f1d1d', (bw + 1) * 2);
+      if (i % Math.ceil(days.length / 14) === 0 || i === days.length - 1) text(x, H - 6, d.key.slice(5));
+    });
+    host.appendChild(svg);
+  }
+
+  function renderTable() {
+    document.getElementById('tableHeading').textContent = '按' + VIEW_NAME[view] + '汇总';
+    var table = document.getElementById('table');
+    table.textContent = '';
+    var thead = el('thead'), g = el('tr', 'group'), h = el('tr');
+    var head = function (row, text, span, cls) {
+      var th = el('th', cls, text);
+      if (span) th.colSpan = span;
+      if (cls) th.rowSpan = 2;
+      row.appendChild(th);
+    };
+    [['期间', 1], ['记录', 1], ['正常放行', 1], ['可疑', 1], ['送审', 1], ['无违规', 1], ['1 档', 1], ['2 档', 1], ['3 档', 1], ['漏审', 6], ['粗筛超时', 1], ['白送率', 1], ['通知', 1]]
+      .forEach(function (c) { head(g, c[0], c[1] === 1 ? null : c[1], c[1] === 1 ? 'plain' : null); });
+    thead.appendChild(g);
+    // 漏审五小类的短表头
+    var SHORT = { notSampled: '没抽中', budget: '预算拦', gatedTimeout: '确认超时', screenTimeout: '粗筛超时未复检', judgeFailed: '终审失败' };
+    // 漏审：合计一列，下面再分五小类（与表体的「漏审 + 五小类」六个格一一对应）
+    head(h, '合计');
+    Object.keys(L.miss).forEach(function (k) { head(h, SHORT[k]); });
+    thead.appendChild(h);
+    table.appendChild(thead);
+    var tbody = el('tbody');
+    rows().forEach(function (r) {
+      var tr = el('tr');
+      if (r.key === selected) tr.className = 'on';
+      tr.dataset.key = r.key;
+      var cells = [
+        [r.key + (view === 'day' ? '' : '　' + r.label), ''],
+        [num(r.records), ''], [num(r.pass), ''], [num(r.suspicious), 'susp'], [num(r.sent), ''],
+        [num(r.judged[0]), ''], [num(r.judged[1]), 'viol'], [num(r.judged[2]), 'viol'], [num(r.judged[3]), 'viol'],
+        [num(r.miss), 'miss'], [num(r.notSampled), 'miss'], [num(r.budget), 'miss'], [num(r.gatedTimeout), 'miss'],
+        [num(r.screenTimeout), 'miss'], [num(r.judgeFailed), 'miss'],
+        [num(r.screenUnknown), ''], [pct(r.judged[0], r.sent), ''], [num(r.notify), ''],
+      ];
+      cells.forEach(function (c) { tr.appendChild(el('td', c[1], c[0])); });
+      tr.addEventListener('click', function () { select(r.key); });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    // 自查：表头与表体的列数必须相等（2026-12-06 用户指出表体比表头多一列）
+    var headCols = Array.prototype.reduce.call(g.children, function (n, th) { return n + (th.colSpan || 1); }, 0);
+    var bodyCols = tbody.rows.length ? tbody.rows[0].cells.length : 0;
+    if (bodyCols && headCols !== bodyCols) console.warn('看板表格列数不一致：表头 ' + headCols + '，表体 ' + bodyCols);
+  }
+
+  function item(item, tagText, tagCls) {
+    var box = el('div', 'item');
+    var meta = el('div', 'meta');
+    meta.appendChild(el('span', 'tag' + (tagCls ? ' ' + tagCls : ''), tagText));
+    meta.appendChild(document.createTextNode(item.t + ' · 群 ' + item.g + ' · ' + (item.n || '') + (item.x ? '' : ' · 无文字')));
+    box.appendChild(meta);
+    if (item.x) box.appendChild(el('div', 'text', item.x));
+    var why = item.w || '';
+    box.appendChild(el('div', 'why', why));
+    return box;
+  }
+
+  function renderDetail() {
+    var host = document.getElementById('detail');
+    host.textContent = '';
+    var r = rowOf(selected);
+    document.getElementById('detailHeading').textContent = '明细：' + r.key + '　' + r.label;
+    var days = daysOf(r.key);
+    var miss = [], v = [];
+    DATA.details.forEach(function (d) {
+      if (days.indexOf(d.d) < 0) return;
+      miss = miss.concat(d.miss);
+      v = v.concat(d.viol);
+    });
+    if (miss.length === 0 && v.length === 0) {
+      host.appendChild(el('p', 'muted', '这段时间没有漏审，也没有判违规的记录。'));
+      return;
+    }
+    if (v.length > 0) {
+      var byRule = {}, byImp = {};
+      v.forEach(function (x) { byRule[x.r] = (byRule[x.r] || 0) + 1; if (x.i && x.i !== 'none') byImp[x.i] = (byImp[x.i] || 0) + 1; });
+      var s = v.length + ' 条：';
+      s += L.rules.filter(function (k) { return byRule[k]; }).map(function (k) { return (L.rule[k] || k) + ' ' + byRule[k]; }).join('、');
+      s += '；后果级 ' + Object.keys(L.impact).filter(function (k) { return byImp[k]; }).map(function (k) { return L.impact[k] + ' ' + byImp[k]; }).join('、');
+      host.appendChild(el('h3', null, '违规（' + s + '）'));
+      v.sort(function (a, b) { return b.s - a.s || (a.t < b.t ? -1 : 1); }).forEach(function (x) {
+        var tag = x.s + ' 档 · ' + (L.rule[x.r] || x.r) + (x.i && x.i !== 'none' ? ' · ' + L.impact[x.i] : '') + ' · 置信 ' + x.c;
+        host.appendChild(item(x, tag, 's' + x.s));
+      });
+    }
+    if (miss.length > 0) {
+      host.appendChild(el('h3', null, '漏审（' + miss.length + ' 条）'));
+      Object.keys(L.miss).forEach(function (k) {
+        var list = miss.filter(function (x) { return x.k === k; });
+        if (list.length === 0) return;
+        var groups = {};
+        if (k === 'budget') list.forEach(function (x) { var o = x.o || 'other'; (groups[o] = groups[o] || []).push(x); });
+        else groups[''] = list;
+        Object.keys(groups).forEach(function (o) {
+          var title = L.miss[k] + '（' + groups[o].length + ' 条）' + (o ? '：' + L.origin[o] : '');
+          host.appendChild(el('h3', null, title));
+          groups[o].sort(function (a, b) { return a.t < b.t ? -1 : 1; }).forEach(function (x) {
+            var tag = L.miss[k] + (o ? '·' + L.origin[o] : '');
+            host.appendChild(item(x, tag, 'miss'));
+          });
+        });
+      });
+    }
+  }
+
+  function select(key) {
+    selected = key;
+    renderKpi(); renderTable(); renderDetail();
+    document.getElementById('detail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  document.getElementById('views').addEventListener('click', function (e) {
+    var b = e.target.closest('button');
+    if (!b) return;
+    view = b.dataset.view;
+    Array.prototype.forEach.call(document.querySelectorAll('#views button'), function (x) { x.className = x === b ? 'on' : ''; });
+    selected = rows().length ? rows()[0].key : null;
+    renderKpi(); renderTable(); renderDetail();
+  });
+
+  selected = rows().length ? rows()[0].key : null;
+  if (selected === null) document.getElementById('kpiHeading').textContent = '这段时间没有记录';
+  renderKpi(); renderChart(); renderTable(); renderDetail();
+})();
+</script>
+</body>
+</html>

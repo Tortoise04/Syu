@@ -374,6 +374,7 @@
       <span id="stDry" class="badge plain">dryRun…</span>
       <span id="uptime" class="uptime mono"></span>
       <button id="btnParams" class="primary small">参数</button>
+      <button id="btnStats" class="small" title="按日 / 周 / 月看可疑、各档与漏审（判定记录现算，约 1 秒）">统计看板</button>
     </div>
   </div>
 </header>
@@ -2006,6 +2007,8 @@
     if (!isParams) loadConfig();
   }
   el('btnParams').onclick = openDrawer;
+  // 判定看板（方案 §22）：单独一页，新标签打开；控制台自己不嵌这页，免得 1 秒的现算挡住状态轮询
+  el('btnStats').onclick = () => window.open('/stats', '_blank', 'noopener');
   el('btnCloseDrawer').onclick = closeDrawer;
   el('drawerMask').onclick = closeDrawer;
   el('segParams').onclick = () => switchSeg('params');

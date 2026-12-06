@@ -4,6 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isAbsolute, join, resolve } from 'node:path';
 import { loadConsoleConfig } from '../config.ts';
 import { log, setLogLevel } from '../log.ts';
+import { parseStatsRange, renderStats } from '../stats.ts';
+import type { StatsCache } from '../stats.ts';
 import { parseGroupOwnersInput, parseIdList, readGuardTargets, writeGuardTargets } from './envFile.ts';
 import {
   botInfo,
@@ -68,6 +70,12 @@ const startedAt = Date.now();
 
 /** 掉线看门狗：server.listen 回调里启动；buildState 只读它的状态 */
 let watchdog: ReturnType<typeof startWatchdog> | null = null;
+
+/**
+ * 判定看板（方案 §22）的缓存：同一日期范围、且两个源文件的大小与修改时间都没变时，直接给上一次的页面。
+ * 现算一次约 1 秒（23 万行），源文件每来一条消息就会变，所以它挡住的只是「连点几下刷新」。
+ */
+const statsCache: StatsCache = { key: '', sig: '', html: '' };
 
 /** 告警收件人现取：.env 的 OWNER_QQ ∪ config.json 的 notify.adminQqs（页面改了立刻生效，不用重启） */
 function alertTargets(): number[] {
@@ -755,6 +763,30 @@ const server = createServer((req, res) => {
   if (method === 'GET' && (path === '/' || path === '/index.html')) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end(uiHtml);
+    return;
+  }
+
+  // 判定看板：现算现给，只读本机 data/ 下的判定记录与发出记录；页面含违规原文，所以同样只许本机访问
+  if (method === 'GET' && path === '/stats') {
+    const range = parseStatsRange(url.searchParams);
+    if (range instanceof Error) {
+      sendText(res, 400, range.message);
+      return;
+    }
+    renderStats({
+      violationsPath: join(dataDir, 'violations.jsonl'),
+      sentPath: join(dataDir, 'sent.jsonl'),
+      templatePath: join(repoRoot, 'scripts', 'stats-page.html'),
+      from: range.from,
+      to: range.to,
+      cache: statsCache,
+    }).then(
+      (out) => {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(out.html);
+      },
+      (err: Error) => sendText(res, 500, '看板生成失败：' + err.message),
+    );
     return;
   }
 
