@@ -2,7 +2,7 @@
  * 判定记录的统计口径（方案 §22，2026-12-06）：把 violations.jsonl 的每一行归到互斥的一类，再按日 / 周 / 月汇总。
  *
  * 只读 data/ 下的两个文件，不依赖守卫的判定实现，也不碰判定库。命令行 `scripts/stats.mjs` 与控制台的
- * `/stats` 共用这一份——口径只存在于此处。守卫进程（src/index.ts）不 import 它。
+ * 看板和日报共用分类、计数；不依赖守卫运行状态。
  */
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import readline from 'node:readline';
@@ -16,6 +16,7 @@ const RECORD_ONLY_REASON = '允许的群内交易词，只记录';
 
 export const PASS_LABELS: Record<string, string> = {
   screenClean: '粗筛判干净',
+  forwardEmpty: '转发展开后无文字',
   image: '纯图片',
   gatedClean: '本地确认判干净',
   recordOnly: '只记录词',
@@ -26,7 +27,9 @@ export const MISS_LABELS: Record<string, string> = {
   notSampled: '粗筛可疑·没抽中',
   budget: '预算用完被拦',
   gatedTimeout: '本地确认超时',
-  screenTimeout: '粗筛超时·未复检',
+  screenTimeout: '粗筛失败·未复检',
+  ocrFailed: '图片识别失败',
+  forwardFailed: '转发未展开',
   judgeFailed: '送审了但终审失败',
 };
 
@@ -71,6 +74,13 @@ export function classifyRecord(rec: StatsRow): RecordClass {
   if (reason.startsWith('预算耗尽')) return { bucket: 'miss', kind: 'budget', origin: budgetOrigin(rec) };
   if (reason.startsWith('本地粗筛降级')) return { bucket: 'miss', kind: 'screenTimeout' };
   if (rec.channel === 'gated' && reason.startsWith('本地确认降级')) return { bucket: 'miss', kind: 'gatedTimeout' };
+  if (rec.channel === 'screen' && rec.sampled === undefined) {
+    if (reason.startsWith('转发消息展开失败') || reason.startsWith('转发消息未展开')) return { bucket: 'miss', kind: 'forwardFailed' };
+    if (reason.startsWith('转发消息展开后无可判文字')) {
+      return rec.degraded === true ? { bucket: 'miss', kind: 'ocrFailed' } : { bucket: 'pass', kind: 'forwardEmpty' };
+    }
+    if (rec.degraded === true && reason.startsWith('纯图片')) return { bucket: 'miss', kind: 'ocrFailed' };
+  }
   if (rec.degraded === true) return { bucket: 'miss', kind: 'judgeFailed' };
   if (reason.startsWith('粗筛 clean')) return { bucket: 'pass', kind: 'screenClean' };
   if (reason.startsWith('纯图片')) return { bucket: 'pass', kind: 'image' };
@@ -132,6 +142,9 @@ export interface PeriodCounts {
   budget: number;
   gatedTimeout: number;
   screenTimeout: number;
+  ocrFailed: number;
+  forwardFailed: number;
+  forwardEmpty: number;
   judgeFailed: number;
   budgetOrigin: Record<OriginKey, number>;
   /** 粗筛没判成（超时 / 报错）的全部 */
@@ -171,7 +184,7 @@ export interface StatsData {
   details: { d: string; miss: DetailItem[]; viol: DetailItem[] }[];
 }
 
-function emptyCounts(): PeriodCounts {
+export function emptyCounts(): PeriodCounts {
   return {
     records: 0,
     pass: 0,
@@ -187,6 +200,9 @@ function emptyCounts(): PeriodCounts {
     budget: 0,
     gatedTimeout: 0,
     screenTimeout: 0,
+    ocrFailed: 0,
+    forwardFailed: 0,
+    forwardEmpty: 0,
     judgeFailed: 0,
     budgetOrigin: { keyword: 0, gated: 0, screenSuspicious: 0, screenClean: 0, screenUnknown: 0, other: 0 },
     screenUnknown: 0,
@@ -208,7 +224,7 @@ function bump(map: Record<string, number>, key: string): void {
 }
 
 /** 把一条记录的归类记进一份计数 */
-function addCounts(c: PeriodCounts, rec: StatsRow, cls: RecordClass): void {
+export function addCounts(c: PeriodCounts, rec: StatsRow, cls: RecordClass): void {
   if (cls.bucket === 'pass') {
     c.pass += 1;
     bumpNamed(c, cls.kind);
@@ -440,7 +456,7 @@ export function summarize(c: PeriodCounts): string {
     `1 档 ${c.judged[1]}`,
     `2 档 ${c.judged[2]}`,
     `3 档 ${c.judged[3]}`,
-    `漏审 ${c.miss}（没抽中 ${c.notSampled} / 预算拦 ${c.budget} / 确认超时 ${c.gatedTimeout} / 粗筛超时未复检 ${c.screenTimeout} / 终审失败 ${c.judgeFailed}）`,
+    `漏审 ${c.miss}（没抽中 ${c.notSampled} / 预算拦 ${c.budget} / 确认超时 ${c.gatedTimeout} / 粗筛失败未复检 ${c.screenTimeout} / 图片识别失败 ${c.ocrFailed} / 转发未展开 ${c.forwardFailed} / 终审失败 ${c.judgeFailed}）`,
     `通知 ${c.notify}`,
   ].join('｜');
 }

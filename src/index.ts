@@ -12,7 +12,8 @@ import { resolveCaseIndexDir } from './guard/cases.ts';
 import { IMPACT_TITLES, impactOf, shouldNotify } from './guard/level.ts';
 import { handleMessage, handleReport, notifyPasses, thresholdFor } from './guard/pipeline.ts';
 import { appendViolation } from './guard/record.ts';
-import { executeAction, notifyOwners, replyToOperator, RULE_TITLES } from './guard/action.ts';
+import { createDigest } from './guard/digest.ts';
+import { sendDigestPart, executeAction, notifyOwners, replyToOperator, RULE_TITLES } from './guard/action.ts';
 import type { ActionDeps } from './guard/action.ts';
 import { isSelfTestCommand, runSelfTest } from './guard/selftest.ts';
 import type { SelfTestContext } from './guard/selftest.ts';
@@ -136,6 +137,7 @@ const client = new OneBotClient({
   wsUrl: config.onebot.wsUrl,
   token: config.onebot.token,
   onReady: (info) => {
+    void digestTick?.();
     log.ok(`已连上协议端，登录为 ${info.nickname}（${info.user_id}），守 ${guardGroups.size} 个群`);
     log.info(
       `M2b：动作链路已接线，dryRun=${String(config.actions.dryRun)}` +
@@ -669,4 +671,21 @@ log.info(
 );
 startConfigWatcher();
 log.info('配置热加载：已盯住 config.json / .env / data/learned-keywords.json（改完 1 秒内生效，也可 #test reload）');
+// 日报按本机环境显式启用；每次发送前重查热加载后的授权与开关。
+const digestOwner = Number(process.env.SYU_DIGEST_OWNER);
+const digestDir = process.env.SYU_DIGEST_DIR?.trim();
+const digestTick = process.env.SYU_DIGEST_ENABLED === '1' && digestDir && config.onebot.ownerQqs.includes(digestOwner)
+  ? createDigest({
+      dir: digestDir, owner: digestOwner, dataDir: config.dataDir,
+      python: process.env.SYU_DIGEST_PYTHON?.trim() || 'python',
+      groups: () => [...guardGroups],
+      allowed: (group, owner) => client.online && guardGroups.has(group) && config.onebot.ownerQqs.includes(owner)
+        && config.notify.enabled && !config.actions.dryRun,
+      send: (owner, part, payload) => sendDigestPart(client, owner, part, payload),
+      warn: message => log.warn(`[digest] ${message}`),
+    }) : undefined;
+if (digestTick) {
+  setInterval(() => { void digestTick(); }, 30000).unref();
+  log.info('[digest] 昨日群报已配置，09:30 起在线检查，受通知及干跑开关约束');
+} else if (process.env.SYU_DIGEST_ENABLED === '1') log.warn('[digest] 未配置独立目录或未指定有效主人，日报停用');
 client.connect();

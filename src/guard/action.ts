@@ -40,6 +40,20 @@ export interface ActionClientPort {
   sendPrivate(userId: number | string, message: string | MessageSegment[]): Promise<number>;
 }
 
+/** 日报是独立的私聊通道，不参与群内动作、通知计数和兜底。 */
+export async function sendDigestPart(
+  client: Pick<ActionClientPort, 'sendPrivate'> & { call(action: string, params: Record<string,unknown>, timeout: number): Promise<unknown> },
+  owner: number, part: 'text' | 'file', payload: string,
+): Promise<void> {
+  if (part === 'text') {
+    const id = await client.sendPrivate(owner, payload);
+    if (!Number.isSafeInteger(id) || id === 0) throw Error('日报文字回执不明');
+  } else {
+    const name = '群守卫判定明细-' + payload.split(/[\\/]/).pop()!.replace(/-\d+\.docx$/, '.docx');
+    await client.call('upload_private_file', { user_id: owner, file: payload, name }, 60000);
+  }
+}
+
 export interface ActionStatePort {
   readonly snapshot: { lastActionMessageId?: number };
   setLastActionMessageId(id: number | undefined): void;

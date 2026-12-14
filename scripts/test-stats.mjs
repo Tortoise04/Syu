@@ -62,6 +62,12 @@ await test('2) 分类：漏审五小类', () => {
   }
 });
 
+await test('2b) OCR、转发与云失败在日周月不能混算', async () => {
+  const rows = ['纯图片消息，图片 OCR 失败/超时，只记录', '转发消息展开失败，只记录', '转发消息展开后无可判文字，只记录', '终审失败'].map((reason,i) => rec({ reason, degraded:i !== 2 }));
+  const d = await aggregate(of(rows), of([]));
+  for (const [c] of Object.values(d.periods)) assert.deepEqual([c.ocrFailed,c.forwardFailed,c.forwardEmpty,c.judgeFailed,c.miss,c.pass], [1,1,1,1,3,1]);
+});
+
 await test('3) 分类：预算拦下的按被拦前走到哪一步再分', () => {
   const r = (over) => classifyRecord(rec({ reason: '预算耗尽（每日/单群上限已满），本条不送审，只记录', degraded: true, ...over }));
   assert.deepEqual(r({ channel: 'keyword' }), { bucket: 'miss', kind: 'budget', origin: 'keyword' });
@@ -189,19 +195,19 @@ await test('9) 看板页面：内嵌数据能原样解析回来，原话里的 <
   assert.equal(embedJson({ a: '</script>' }), '{"a":"\\u003c/script>"}', '转义后的文本里是反斜杠加 u003c');
 });
 
-await test('10) 看板页面：页面脚本能过语法检查，不引外部资源，五小类都有说明', async () => {
+await test('10) 看板页面：页面脚本能过语法检查，不引外部资源，七小类都有说明', async () => {
   const html = buildStatsPage(await aggregate(of(fixtures), of(sentRows), {}), template);
   const dataEnd = html.indexOf('</script>', html.indexOf(DATA_OPEN));
   const logic = html.slice(html.indexOf('<script>', dataEnd) + '<script>'.length, html.lastIndexOf('</script>'));
   assert.doesNotThrow(() => new Function(logic));
   assert.equal(/(?:src|href)="https?:\/\//.test(html), false, '单文件，不引外部资源');
-  for (const text of ['粗筛可疑·没抽中', '预算用完被拦', '本地确认超时', '粗筛超时·未复检', '送审了但终审失败', '粗筛干净（抽中复核）', '漏审']) {
+  for (const text of ['粗筛可疑·没抽中', '预算用完被拦', '本地确认超时', '粗筛失败·未复检', '图片识别失败', '转发未展开', '送审了但终审失败', '粗筛干净（抽中复核）', '漏审']) {
     assert.ok(html.includes(text), '缺文案 ' + text);
   }
   assert.ok(logic.includes('MISS_NOTE[k]'), '小类说明要在使用之前定义：脚本里先查得到 MISS_NOTE');
   assert.ok(logic.indexOf('var MISS_NOTE') < logic.indexOf('MISS_NOTE[k]'));
-  // 表头与表体列数要相等：漏审是「合计 + 五小类」六格，表头就得跨六列
-  assert.ok(template.includes("['漏审', 6]"), '表头的漏审要跨 6 列（合计 + 五小类）');
+  assert.ok(template.includes("['漏审', 1 + Object.keys(L.miss).length]"));
+  assert.ok(logic.includes('...Object.keys(L.miss).map('));
   assert.ok(logic.includes('headCols !== bodyCols'), '页面要自查表头与表体列数');
 });
 

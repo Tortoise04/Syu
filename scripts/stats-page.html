@@ -105,6 +105,8 @@
     budget: '要送云时当日预算已用完（每日或单群上限），没有送。被拦前走到哪一步，见下面「预算拦下的来源」。',
     gatedTimeout: '命中需要本地确认的词，但带思考的本地确认超时或报错，没有结论。',
     screenTimeout: '本地粗筛超时或报错，又没有抽中复检，等于这条没人看过。',
+    ocrFailed: '图片识别失败，没有可判文字。',
+    forwardFailed: '合并转发未能展开，没有可判文字。',
     judgeFailed: '送了云端，但终审超时、报错、被截断或返回格式不对，没有拿到结论。',
   };
   var ORIGIN_NOTE = {
@@ -144,15 +146,15 @@
 
   var dl = document.getElementById('rules');
   function note(term, text) { dl.appendChild(el('dt', null, term)); dl.appendChild(el('dd', null, text)); }
-  note('正常放行', '粗筛判干净、纯图片、本地确认判干净、只记录词的消息。只记了一行，没有人再去看。');
+  note('正常放行', '粗筛判干净、纯图片、转发展开无字、本地确认判干净、只记录词的消息。只记了一行，没有人再去看。');
   note('可疑', '本地粗筛标了「要看」的消息：含送审的、没抽中的、可疑后被预算拦下的。');
   note('送审', '送到云端并拿到结论的条数，含关键词、链接、举报、本地确认、粗筛各路来源。');
   note('无违规 / 1 / 2 / 3 档', '云端终审的结论。1 / 2 / 3 档合起来是「违规」。');
-  note('漏审', '该看但没有人给出结论的消息，分五小类：');
+  note('漏审', '该看但没有人给出结论的消息，按原因分类：');
   Object.keys(L.miss).forEach(function (k) { note('　' + L.miss[k], MISS_NOTE[k]); });
   note('预算拦下的来源', '「预算用完被拦」按被拦前走到哪一步再分：');
   Object.keys(ORIGIN_NOTE).forEach(function (k) { note('　' + L.origin[k], ORIGIN_NOTE[k]); });
-  note('粗筛超时', '本地粗筛没给出结论（超时 / 报错）的条数，含之后抽中复检送审的。');  note('白送率', '送审后判无违规的条数 ÷ 送审条数。越高，说明可疑标得越宽。');
+  note('粗筛失败', '本地粗筛没给出结论（超时 / 报错）的条数，含之后抽中复检送审的。');  note('白送率', '送审后判无违规的条数 ÷ 送审条数。越高，说明可疑标得越宽。');
   note('通知', '实际发给主人的私聊条数（炸群级证据等），取自发出记录，发送失败的除外。');
   note('周', '从周一起算。');
 
@@ -186,7 +188,7 @@
       ['susp', '可疑', r.suspicious, '占记录 ' + pct(r.suspicious, r.records)],
       ['', '送审', r.sent, '白送率 ' + white],
       ['viol', '违规', viol(r), '1 档 ' + r.judged[1] + ' · 2 档 ' + r.judged[2] + ' · 3 档 ' + r.judged[3]],
-      ['miss', '漏审', r.miss, '粗筛超时 ' + num(r.screenUnknown) + ' 条'],
+      ['miss', '漏审', r.miss, '粗筛失败 ' + num(r.screenUnknown) + ' 条'],
       ['', '通知', r.notify, '私聊条数'],
     ];
     cards.forEach(function (c) {
@@ -256,12 +258,11 @@
       if (cls) th.rowSpan = 2;
       row.appendChild(th);
     };
-    [['期间', 1], ['记录', 1], ['正常放行', 1], ['可疑', 1], ['送审', 1], ['无违规', 1], ['1 档', 1], ['2 档', 1], ['3 档', 1], ['漏审', 6], ['粗筛超时', 1], ['白送率', 1], ['通知', 1]]
+    [['期间', 1], ['记录', 1], ['正常放行', 1], ['可疑', 1], ['送审', 1], ['无违规', 1], ['1 档', 1], ['2 档', 1], ['3 档', 1], ['漏审', 1 + Object.keys(L.miss).length], ['粗筛失败', 1], ['白送率', 1], ['通知', 1]]
       .forEach(function (c) { head(g, c[0], c[1] === 1 ? null : c[1], c[1] === 1 ? 'plain' : null); });
     thead.appendChild(g);
-    // 漏审五小类的短表头
-    var SHORT = { notSampled: '没抽中', budget: '预算拦', gatedTimeout: '确认超时', screenTimeout: '粗筛超时未复检', judgeFailed: '终审失败' };
-    // 漏审：合计一列，下面再分五小类（与表体的「漏审 + 五小类」六个格一一对应）
+    // 表头和表体共用统计模块给出的分类顺序。
+    var SHORT = { notSampled: '没抽中', budget: '预算拦', gatedTimeout: '确认超时', screenTimeout: '粗筛未复检', ocrFailed: 'OCR 失败', forwardFailed: '转发未展开', judgeFailed: '终审失败' };
     head(h, '合计');
     Object.keys(L.miss).forEach(function (k) { head(h, SHORT[k]); });
     thead.appendChild(h);
@@ -275,8 +276,7 @@
         [r.key + (view === 'day' ? '' : '　' + r.label), ''],
         [num(r.records), ''], [num(r.pass), ''], [num(r.suspicious), 'susp'], [num(r.sent), ''],
         [num(r.judged[0]), ''], [num(r.judged[1]), 'viol'], [num(r.judged[2]), 'viol'], [num(r.judged[3]), 'viol'],
-        [num(r.miss), 'miss'], [num(r.notSampled), 'miss'], [num(r.budget), 'miss'], [num(r.gatedTimeout), 'miss'],
-        [num(r.screenTimeout), 'miss'], [num(r.judgeFailed), 'miss'],
+        [num(r.miss), 'miss'], ...Object.keys(L.miss).map(function (k) { return [num(r[k]), 'miss']; }),
         [num(r.screenUnknown), ''], [pct(r.judged[0], r.sent), ''], [num(r.notify), ''],
       ];
       cells.forEach(function (c) { tr.appendChild(el('td', c[1], c[0])); });
