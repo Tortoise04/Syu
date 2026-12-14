@@ -87,6 +87,36 @@ export type GuardConfig = {
     exemptPhrases: string[];
   };
   screen: { baseUrl: string; model: string; enabled: boolean; timeoutMs: number; gatedTimeoutMs: number };
+  /**
+   * 图片 OCR（方案 §24，2026-12-12）：纯图 / 图+短文字先认字，再走同一套判定。
+   * 只影响带图消息；文字链路口径不变。默认开，单张失败不影响文字通道。
+   */
+  ocr: {
+    enabled: boolean;
+    /** 单张图（含 PowerShell 启动）超时 */
+    timeoutMs: number;
+    /** 一条消息最多认几张 */
+    maxImages: number;
+    /** 小于这个字节数跳过（表情包/小图标） */
+    minBytes: number;
+    /** 每天最多认多少张（进程内计数，跨日重置） */
+    dailyCap: number;
+    /** 文字层去掉占位符后超过这个长度就不 OCR（图配长文，不划算） */
+    maxTextLen: number;
+  };
+  /**
+   * 合并转发展开（方案 §25，2026-12-12）：[forward] 里的文字和图片也进判定。
+   * 只展开一层；节点数/字数/图片数都有上限，取不到就回落原占位符。
+   */
+  forward: {
+    enabled: boolean;
+    /** 一条转发最多渲染多少条节点 */
+    maxNodes: number;
+    /** 渲染文本字数上限 */
+    maxChars: number;
+    /** 转发里最多取几张图（OCR + 终审） */
+    maxImages: number;
+  };
   judge: {
     baseUrl: string;
     apiKey?: string;
@@ -139,7 +169,7 @@ const LOG_LEVELS: LogLevel[] = ['debug', 'info', 'warn', 'error'];
 
 const CONFIG_FILE_DEFAULT = 'config.json';
 const KEYWORD_RULE_IDS: KeywordRuleId[] = ['R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11'];
-const TOP_KEYS = ['guard', 'screen', 'judge', 'actions', 'dataDir', 'console', 'notify', 'collect', 'inbox'];
+const TOP_KEYS = ['guard', 'screen', 'judge', 'actions', 'dataDir', 'console', 'notify', 'collect', 'inbox', 'ocr', 'forward'];
 const GUARD_KEYS = [
   'keywords',
   'thresholds',
@@ -154,6 +184,8 @@ const GUARD_KEYS = [
 ];
 const ACTIONS_KEYS = ['dryRun', 'groupSilent', 'muteEnabled', 'cooldownMs', 'actionDailyCap'];
 const CONSOLE_KEYS = ['enabled', 'host', 'port', 'napcatDir', 'qqPath'];
+const OCR_KEYS = ['enabled', 'timeoutMs', 'maxImages', 'minBytes', 'dailyCap', 'maxTextLen'];
+const FORWARD_KEYS = ['enabled', 'maxNodes', 'maxChars', 'maxImages'];
 const NOTIFY_KEYS = ['enabled', 'adminQqs', 'recipients', 'groupRecipients'];
 const COLLECT_KEYS = ['enabled', 'dir'];
 const SAMPLE_KEYS = ['suspicious', 'clean', 'unknown'];
@@ -191,6 +223,18 @@ const DEFAULT_SCREEN = {
   timeoutMs: 8000,
   gatedTimeoutMs: 30000,
 };
+/** 图片 OCR（方案 §24）：零依赖 Windows 内置引擎；失败只降级，不影响文字通道 */
+const DEFAULT_OCR = {
+  enabled: true,
+  timeoutMs: 4000,
+  maxImages: 2,
+  minBytes: 4096,
+  dailyCap: 1500,
+  /** 「图 + 短文字」的界：超过就不 OCR */
+  maxTextLen: 40,
+};
+/** 合并转发展开（方案 §25）：默认开；上限防「一条转发拖垮一条消息」 */
+const DEFAULT_FORWARD = { enabled: true, maxNodes: 30, maxChars: 2000, maxImages: 2 };
 const DEFAULT_JUDGE = { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', maxTokens: 512, timeoutMs: 20000 };
 const DEFAULT_DATA_DIR = './data';
 /** 原始流落盘：默认关；目录必须是服务器 D 盘（含原文，不进 Syncthing 共享目录） */
@@ -202,11 +246,11 @@ const INBOX_KEYS = ['enabled', 'dir'];
 const CAP_RULE_IDS = ['REDLINE', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'OTHER'];
 /** 动作链路默认值：dryRun 默认 true 是安全阀，配错了也只是不发消息 */
 const DEFAULT_ACTIONS: ActionsConfig = { dryRun: true, groupSilent: false, muteEnabled: false, cooldownMs: 300000, actionDailyCap: 40 };
-/** 控制台默认值：只监听本机 8789；NapCat 用 D:\Syu\napcat，QQ 用系统安装版（副本 QQ 会被服务端判会话失效，见方案 §17.3） */
+/** 控制台默认值：只监听本机 8790；NapCat 用 D:\Syu\napcat，QQ 用系统安装版（副本 QQ 会被服务端判会话失效，见方案 §17.3） */
 const DEFAULT_CONSOLE: ConsoleConfig = {
   enabled: true,
   host: '127.0.0.1',
-  port: 8789,
+  port: 8790,
   napcatDir: 'D:\\Syu\\napcat',
   qqPath: 'C:\\Program Files\\Tencent\\QQNT\\QQ.exe',
 };
@@ -838,12 +882,57 @@ function parseScreenSection(file: Record<string, unknown> | null, problems: stri
   };
 }
 
+function parseOcrSection(file: Record<string, unknown> | null, problems: string[]): GuardConfig['ocr'] {
+  const src = file === null ? undefined : file.ocr;
+  if (src === undefined) {
+    if (file !== null) defaulted('ocr');
+    return { ...DEFAULT_OCR };
+  }
+  if (!isPlainObject(src)) {
+    problems.push('config.json 的 ocr 必须是对象');
+    return { ...DEFAULT_OCR };
+  }
+  const extra = Object.keys(src).filter((k) => !OCR_KEYS.includes(k));
+  if (extra.length > 0) {
+    problems.push('config.json 的 ocr 有未知键：' + extra.join(', ') + '（只认 ' + OCR_KEYS.join(' / ') + '）');
+  }
+  return {
+    enabled: parseBool(src.enabled, 'ocr.enabled', DEFAULT_OCR.enabled, problems),
+    timeoutMs: parsePositiveInt(src.timeoutMs, 'ocr.timeoutMs', DEFAULT_OCR.timeoutMs, problems),
+    maxImages: parsePositiveInt(src.maxImages, 'ocr.maxImages', DEFAULT_OCR.maxImages, problems),
+    minBytes: parsePositiveInt(src.minBytes, 'ocr.minBytes', DEFAULT_OCR.minBytes, problems),
+    dailyCap: parsePositiveInt(src.dailyCap, 'ocr.dailyCap', DEFAULT_OCR.dailyCap, problems),
+    maxTextLen: parsePositiveInt(src.maxTextLen, 'ocr.maxTextLen', DEFAULT_OCR.maxTextLen, problems),
+  };
+}
+
+function parseForwardSection(file: Record<string, unknown> | null, problems: string[]): GuardConfig['forward'] {
+  const src = file === null ? undefined : file.forward;
+  if (src === undefined) {
+    if (file !== null) defaulted('forward');
+    return { ...DEFAULT_FORWARD };
+  }
+  if (!isPlainObject(src)) {
+    problems.push('config.json 的 forward 必须是对象');
+    return { ...DEFAULT_FORWARD };
+  }
+  const extra = Object.keys(src).filter((k) => !FORWARD_KEYS.includes(k));
+  if (extra.length > 0) {
+    problems.push('config.json 的 forward 有未知键：' + extra.join(', ') + '（只认 ' + FORWARD_KEYS.join(' / ') + '）');
+  }
+  return {
+    enabled: parseBool(src.enabled, 'forward.enabled', DEFAULT_FORWARD.enabled, problems),
+    maxNodes: parsePositiveInt(src.maxNodes, 'forward.maxNodes', DEFAULT_FORWARD.maxNodes, problems),
+    maxChars: parsePositiveInt(src.maxChars, 'forward.maxChars', DEFAULT_FORWARD.maxChars, problems),
+    maxImages: parsePositiveInt(src.maxImages, 'forward.maxImages', DEFAULT_FORWARD.maxImages, problems),
+  };
+}
+
 function parseJudgeSection(
   file: Record<string, unknown> | null,
   env: NodeJS.ProcessEnv,
   problems: string[],
-): GuardConfig['judge'] {
-  const src = file === null ? undefined : file.judge;
+): GuardConfig['judge'] {  const src = file === null ? undefined : file.judge;
   let obj: Record<string, unknown> = {};
   if (src === undefined) {
     if (file !== null) defaulted('judge');
@@ -1266,6 +1355,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GuardConfig {
   const file = readConfigFile(configPath, problems);
   const guard = parseGuardSection(file, problems);
   const screen = parseScreenSection(file, problems);
+  const ocr = parseOcrSection(file, problems);
+  const forward = parseForwardSection(file, problems);
   const judge = parseJudgeSection(file, env, problems);
   const actions = parseActionsSection(file, problems);
   const dataDir = parseDataDir(file, problems);
@@ -1288,6 +1379,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GuardConfig {
     mock,
     guard,
     screen,
+    ocr,
+    forward,
     judge,
     notify,
     collect,

@@ -596,12 +596,15 @@ interface CqParse {
   replyId?: number;
   cardTitle?: string;
   cardTexts: string[];
+  /** 合并转发的 id（方案 §25）：内容要另调 get_forward_msg */
+  forwardIds: string[];
 }
 
 function parseCqString(s: string): CqParse {
   const textParts: string[] = [];
   const images: string[] = [];
   const cardTexts: string[] = [];
+  const forwardIds: string[] = [];
   let replyId: number | undefined;
   let cardTitle: string | undefined;
   let last = 0;
@@ -639,11 +642,15 @@ function parseCqString(s: string): CqParse {
       if (bits.text.length > 0) cardTexts.push(bits.text);
       continue;
     }
+    if (name === 'forward') {
+      const id = params.id;
+      if (id !== undefined && id.length > 0) forwardIds.push(id);
+    }
     if (SEG_PLACEHOLDER[name] !== undefined) textParts.push(SEG_PLACEHOLDER[name]);
   }
   if (last < s.length) textParts.push(s.slice(last));
 
-  const out: CqParse = { text: textParts.join(' '), images, cardTexts };
+  const out: CqParse = { text: textParts.join(' '), images, cardTexts, forwardIds };
   if (replyId !== undefined) out.replyId = replyId;
   if (cardTitle !== undefined) out.cardTitle = cardTitle;
   return out;
@@ -656,10 +663,11 @@ function parseCqString(s: string): CqParse {
 export function extractMessage(
   message: string | MessageSegment[],
   raw?: string,
-): { text: string; images: string[]; replyId?: number; cardTitle?: string } {
+): { text: string; images: string[]; forwardIds: string[]; replyId?: number; cardTitle?: string } {
   const textParts: string[] = [];
   const images: string[] = [];
   const cardTexts: string[] = [];
+  const forwardIds: string[] = [];
   let replyId: number | undefined;
   let cardTitle: number | string | undefined;
 
@@ -668,6 +676,7 @@ export function extractMessage(
     if (parsed.text.length > 0) textParts.push(parsed.text);
     for (const u of parsed.images) images.push(u);
     for (const t of parsed.cardTexts) cardTexts.push(t);
+    for (const id of parsed.forwardIds) forwardIds.push(id);
     if (parsed.replyId !== undefined) replyId = parsed.replyId;
     if (parsed.cardTitle !== undefined) cardTitle = parsed.cardTitle;
   } else if (Array.isArray(message)) {
@@ -706,6 +715,11 @@ export function extractMessage(
         if (bits.text.length > 0) cardTexts.push(bits.text);
         continue;
       }
+      if (type === 'forward') {
+        const idRaw = data !== undefined ? data.id : undefined;
+        const id = typeof idRaw === 'number' ? String(idRaw) : pickStr(idRaw);
+        if (id !== undefined && id !== '') forwardIds.push(id);
+      }
       if (SEG_PLACEHOLDER[type] !== undefined) textParts.push(SEG_PLACEHOLDER[type]);
       // at / face / mface / markdown / 未知段：不取昵称、不猜内容
     }
@@ -722,11 +736,13 @@ export function extractMessage(
       for (const t of parsed.cardTexts) cardTexts.push(t);
       if (cardTitle === undefined && parsed.cardTitle !== undefined) cardTitle = parsed.cardTitle;
     }
+    if (forwardIds.length === 0) for (const id of parsed.forwardIds) forwardIds.push(id);
   }
 
-  const out: { text: string; images: string[]; replyId?: number; cardTitle?: string } = {
+  const out: { text: string; images: string[]; forwardIds: string[]; replyId?: number; cardTitle?: string } = {
     text: normalize(textParts.concat(cardTexts).join(' ')),
     images: dedupeStrings(images),
+    forwardIds: dedupeStrings(forwardIds),
   };
   if (replyId !== undefined) out.replyId = replyId;
   if (typeof cardTitle === 'string') out.cardTitle = cardTitle;

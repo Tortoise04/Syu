@@ -161,6 +161,20 @@
     "timeoutMs": 8000,
     "gatedTimeoutMs": 30000
   },
+  "ocr": {
+    "enabled": true,
+    "timeoutMs": 4000,
+    "maxImages": 2,
+    "minBytes": 4096,
+    "dailyCap": 1500,
+    "maxTextLen": 40
+  },
+  "forward": {
+    "enabled": true,
+    "maxNodes": 30,
+    "maxChars": 2000,
+    "maxImages": 2
+  },
   "judge": {
     "baseUrl": "https://api.deepseek.com/v1",
     "model": "deepseek-flash",
@@ -203,7 +217,7 @@
   "console": {
     "enabled": true,
     "host": "127.0.0.1",
-    "port": 8789,
+    "port": 8790,
     "napcatDir": "D:\\Syu\\napcat",
     "qqPath": "C:\\Program Files\\Tencent\\QQNT\\QQ.exe"
   }

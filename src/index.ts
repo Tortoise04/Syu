@@ -6,6 +6,7 @@ import { OneBotClient } from './onebot/client.ts';
 import { StateStore } from './state.ts';
 import { RingBuffer } from './guard/rules.ts';
 import { Screener } from './guard/screen.ts';
+import { OcrRunner } from './guard/ocr.ts';
 import { Judge } from './guard/judge.ts';
 import { resolveCaseIndexDir } from './guard/cases.ts';
 import { IMPACT_TITLES, impactOf, shouldNotify } from './guard/level.ts';
@@ -64,6 +65,13 @@ let screener = new Screener({
   gatedTimeoutMs: config.screen.gatedTimeoutMs,
 });
 
+let ocrRunner = new OcrRunner({
+  timeoutMs: config.ocr.timeoutMs,
+  maxImages: config.ocr.maxImages,
+  minBytes: config.ocr.minBytes,
+  dailyCap: config.ocr.dailyCap,
+});
+
 let judge = new Judge({
   baseUrl: config.judge.baseUrl,
   apiKey: config.judge.apiKey,
@@ -95,6 +103,11 @@ const deps: PipelineDeps = {
   // 色情静默闸门（2026-11-02）：R7/REDLINE 未命中极端词表时只在私聊出声
   silentSex: config.guard.silentSex,
 };
+
+// 图片 OCR（方案 §24）：关掉就是纯文本链路，行为与改动前一致
+if (config.ocr.enabled) {
+  deps.ocr = { maxTextLen: config.ocr.maxTextLen, run: (images) => ocrRunner.run(images) };
+}
 
 /** 原始群消息落盘（方案 §3.3）：默认关；开了就每条都写，失败只打日志 */
 let collector = new Collector({ enabled: config.collect.enabled, dir: config.collect.dir });
@@ -140,9 +153,18 @@ const client = new OneBotClient({
   },
 });
 
+// 合并转发展开（方案 §25）：接到 OneBot 的 get_forward_msg；关掉就只留 [forward] 占位
+deps.forward = config.forward.enabled
+  ? {
+      fetch: (id) => client.getForwardMsg(id),
+      maxNodes: config.forward.maxNodes,
+      maxChars: config.forward.maxChars,
+      maxImages: config.forward.maxImages,
+    }
+  : undefined;
+
 /** 动作链路的依赖：发送出口、状态、开关、接收人名单、发送流水落位；index 不自己发消息 */
-const actionDeps: ActionDeps = {
-  client,
+const actionDeps: ActionDeps = {  client,
   store,
   actions: config.actions,
   ownerQqs: config.onebot.ownerQqs,
@@ -228,6 +250,23 @@ async function reloadConfig(reason: string): Promise<string> {
     });
     deps.screener = screener;
     deps.judge = judge;
+    ocrRunner = new OcrRunner({
+      timeoutMs: next.ocr.timeoutMs,
+      maxImages: next.ocr.maxImages,
+      minBytes: next.ocr.minBytes,
+      dailyCap: next.ocr.dailyCap,
+    });
+    deps.ocr = next.ocr.enabled
+      ? { maxTextLen: next.ocr.maxTextLen, run: (images) => ocrRunner.run(images) }
+      : undefined;
+    deps.forward = next.forward.enabled
+      ? {
+          fetch: (id) => client.getForwardMsg(id),
+          maxNodes: next.forward.maxNodes,
+          maxChars: next.forward.maxChars,
+          maxImages: next.forward.maxImages,
+        }
+      : undefined;
 
     collector = new Collector({ enabled: next.collect.enabled, dir: next.collect.dir });
     inbox = new PrivateInbox({ enabled: next.inbox.enabled, dir: next.inbox.dir });

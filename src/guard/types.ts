@@ -74,6 +74,10 @@ export interface ContextItem {
   text: string;
   /** 本条消息里的图片（URL 或 base64，由 judge 决定怎么拼） */
   images: string[];
+  /** 合并转发的 id（方案 §25）；内容要另调 get_forward_msg 展开 */
+  forwardIds?: string[];
+  /** 图片 OCR 认出来的文字（方案 §24）；没跑 OCR 或没认出来就没有这个字段 */
+  ocrText?: string;
   /** 被举报/被追问的那条 */
   isTarget: boolean;
 }
@@ -157,6 +161,11 @@ export interface ViolationRecord {
   channel: Channel;
   /** 原文摘要，最长 200 字 */
   text: string;
+  /**
+   * 图片 OCR 认出来的文字（方案 §24，2026-12-12）：最长 200 字。
+   * 只有走过 OCR 的图片消息才有；和 text 分开，读的一侧能分清「原文」和「图里认出来的」。
+   */
+  ocrText?: string;
   rule: RuleId;
   extraRules: RuleId[];
   severity: Severity;

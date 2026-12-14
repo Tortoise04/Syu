@@ -77,7 +77,7 @@ function degraded(reason = '网络失败') {
   return { severity: 0, confidence: 0, reason, rule: 'OTHER', degraded: true };
 }
 
-function harness({ store, now, random } = {}) {
+function harness({ store, now, random, ocr } = {}) {
   const h = {
     judgeCalls: 0,
     screenCalls: 0,
@@ -109,6 +109,7 @@ function harness({ store, now, random } = {}) {
   };
   if (now) deps.now = now;
   if (random) deps.random = random;
+  if (ocr !== undefined) deps.ocr = ocr;
   h.deps = deps;
   h.ring = new RingBuffer(30);
   h.ctx = { ring: h.ring };
@@ -242,6 +243,143 @@ await test('2c) 纯图片 ⇒ 不跑粗筛、不送审、只落 0 级记录', as
   assert.equal(res.record.severity, 0);
   assert.equal(res.record.rule, 'OTHER');
   assert.ok(res.record.reason.includes('纯图片'), '理由要说清是纯图');
+});
+
+// ------------------------------------------- 2d-2h 图片 OCR（方案 §24，2026-12-12）
+await test('2c1) 纯图 + OCR 认出拆字链接 ⇒ 走 link 必判，记录带 ocrText', async () => {
+  const { h } = await fresh();
+  h.deps.ocr = {
+    maxTextLen: 40,
+    async run() {
+      return { texts: ['y r 9 9 8 . c c'], engine: 'fake', ms: 1, degraded: false };
+    },
+  };
+  const ev = groupMsg({ message: [{ type: 'image', data: { file: 'a.jpg' } }] });
+  const res = await handleMessage(ev, h.ctx, h.deps);
+  assert.equal(h.judgeCalls, 1, '图里有链接必须送云，不抽签');
+  assert.equal(h.judgeInputs[0].channel, 'link');
+  assert.equal(h.screenCalls, 0);
+  assert.equal(res.record.severity, 2);
+  assert.ok(res.record.ocrText.includes('yr998.cc'), 'ocrText 要落归一化后的域名');
+});
+
+await test('2c2) 纯图 + OCR 只有普通文字 ⇒ 不跳过粗筛，走 screen', async () => {
+  const { h } = await fresh();
+  h.deps.ocr = {
+    maxTextLen: 40,
+    async run() {
+      return { texts: ['晚 上 好 呀'], engine: 'fake', ms: 1, degraded: false };
+    },
+  };
+  const ev = groupMsg({ message: [{ type: 'image', data: { file: 'a.jpg' } }] });
+  const res = await handleMessage(ev, h.ctx, h.deps);
+  assert.equal(h.screenCalls, 1, '认到字就要跑本地粗筛');
+  assert.equal(h.judgeCalls, 0);
+  assert.equal(res.record.ocrText, '晚上好呀');
+});
+
+await test('2c3) OCR 抛异常 ⇒ 回落纯图只记录，标 degraded，不判 clean', async () => {
+  const { h } = await fresh();
+  h.deps.ocr = {
+    maxTextLen: 40,
+    async run() {
+      throw new Error('引擎炸了');
+    },
+  };
+  const ev = groupMsg({ message: [{ type: 'image', data: { file: 'a.jpg' } }] });
+  const res = await handleMessage(ev, h.ctx, h.deps);
+  assert.equal(res.record.severity, 0);
+  assert.equal(res.record.degraded, true);
+  assert.equal(h.screenCalls, 0);
+  assert.equal(h.judgeCalls, 0);
+  assert.ok(res.record.reason.includes('OCR'));
+});
+
+await test('2c4) 图 + 长文字 ⇒ 不做 OCR（不花预算）', async () => {
+  const { h } = await fresh();
+  let calls = 0;
+  h.deps.ocr = {
+    maxTextLen: 40,
+    async run() {
+      calls += 1;
+      return { texts: [], engine: 'fake', ms: 0, degraded: false };
+    },
+  };
+  const longText = '图'.repeat(41);
+  const ev = groupMsg({ message: [{ type: 'text', data: { text: longText } }, { type: 'image', data: { file: 'a.jpg' } }] });
+  await handleMessage(ev, h.ctx, h.deps);
+  assert.equal(calls, 0);
+});
+
+await test('2c5) OCR 归一化：拆字域名 / 汉字空格 / 句号点', async () => {
+  const { normalizeOcrText } = await import('../src/guard/ocr.ts');
+  assert.equal(normalizeOcrText('y r 9 9 8 . c c'), 'yr998.cc');
+  assert.equal(normalizeOcrText('不 是 你 最 近 忙 啥'), '不是你最近忙啥');
+  assert.equal(normalizeOcrText('输 入 往 纸 y r 9 9 8 。 c c'), '输入往纸 yr998.cc');
+});
+
+// ------------------------------------------- 2c6-2c8 合并转发展开（方案 §25）
+await test('2c6) 合并转发：展开出拆字链接 ⇒ 走 link 必判，记录带转发内容', async () => {
+  const { h } = await fresh();
+  const calls = [];
+  h.deps.forward = {
+    maxNodes: 30,
+    maxChars: 2000,
+    maxImages: 2,
+    async fetch(id) {
+      calls.push(id);
+      return {
+        messages: [
+          { sender: { nickname: '甲' }, message: [{ type: 'text', data: { text: '看这个 y r 9 9 8 . c c' } }] },
+          { sender: { nickname: '乙' }, message: [{ type: 'text', data: { text: '收到' } }] },
+        ],
+      };
+    },
+  };
+  const ev = groupMsg({ message: [{ type: 'forward', data: { id: 'FWD1' } }] });
+  const res = await handleMessage(ev, h.ctx, h.deps);
+  assert.deepEqual(calls, ['FWD1']);
+  assert.equal(h.judgeCalls, 1, '转发里的链接也要必判');
+  assert.equal(h.judgeInputs[0].channel, 'link');
+  assert.ok(String(res.record.text).includes('[转发2条]'), '记录里要能看出这是转发');
+  assert.ok(String(res.record.text).includes('甲'));
+});
+
+await test('2c7) 合并转发取不到 ⇒ 标 degraded、只记录、不误判 clean', async () => {
+  const { h } = await fresh();
+  h.deps.forward = { maxNodes: 30, maxChars: 2000, maxImages: 2, async fetch() { return null; } };
+  const ev = groupMsg({ message: [{ type: 'forward', data: { id: 'FWD2' } }] });
+  const res = await handleMessage(ev, h.ctx, h.deps);
+  assert.equal(h.screenCalls, 0);
+  assert.equal(h.judgeCalls, 0);
+  assert.equal(res.record.degraded, true);
+  assert.ok(res.record.reason.includes('展开失败'));
+});
+
+await test('2c8) 转发解析/渲染：两种形状 + 节点与字数上限', async () => {
+  const { parseForwardNodes, renderForward } = await import('../src/guard/forward.ts');
+  const a = parseForwardNodes({
+    messages: [{ sender: { nickname: 'A' }, message: [{ type: 'text', data: { text: '你 好' } }] }],
+  });
+  assert.equal(a.length, 1);
+  assert.equal(a[0].nickname, 'A');
+  assert.equal(a[0].text, '你好');
+
+  const b = parseForwardNodes({
+    messages: [{ type: 'node', data: { nickname: 'B', content: [{ type: 'text', data: { text: 'yo' } }] } }],
+  });
+  assert.equal(b.length, 1);
+  assert.equal(b[0].nickname, 'B');
+  assert.equal(b[0].text, 'yo');
+
+  const nodes = Array.from({ length: 5 }, (_, i) => ({ nickname: 'N' + String(i), text: '第' + String(i) + '条', images: [] }));
+  const r = renderForward(nodes, { maxNodes: 2, maxChars: 2000 });
+  assert.equal(r.total, 5);
+  assert.equal(r.shown, 2);
+  assert.equal(r.truncated, true);
+  assert.ok(r.text.includes('[转发5条]'));
+
+  assert.equal(renderForward([], { maxNodes: 2, maxChars: 2000 }).text, '');
 });
 
 // ----------------------------------------------- 3 recordOnly 不送审不吃预算

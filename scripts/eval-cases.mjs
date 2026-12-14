@@ -37,7 +37,7 @@ const N = Number(arg('n', '150')) || 150;
 const SEED = Number(arg('seed', '1')) || 1;
 const CONC = Math.max(1, Number(arg('concurrency', '4')) || 4);
 const OUT = arg('out', 'D:/Syu/samples/eval-cases.json');
-// --from-labels：不从 violations.jsonl 随机抽，改成用库里已人工标注的那批判定，
+// --from-labels：不从 violations.jsonl 随机抽，改成用库里已人工标注的那批判定（--label-since=YYYY-MM-DD 可只取某天之后标的），
 // 这样 A/B 的结果能直接对照人工结论算「改对 / 改错」，而不是只能说「变了多少」。
 const FROM_LABELS = process.argv.includes('--from-labels');
 
@@ -118,6 +118,7 @@ function take(list, k) {
 // 正例:负例 ≈ 2:1，贴近库里 1334:771 的真实比例
 let sample;
 if (FROM_LABELS) {
+  const LABEL_SINCE = arg('label-since', '');
   const db = openDecisionDb(resolveDbPath(ROOT));
   const rows = db
     .prepare(
@@ -125,10 +126,10 @@ if (FROM_LABELS) {
               d.channel, d.user_id, d.nickname, d.impact, l.verdict AS truth
          FROM decisions d
          JOIN labels l ON l.group_id = d.group_id AND l.message_id = d.message_id
-        WHERE length(trim(d.text)) > 0
+        WHERE length(trim(d.text)) > 0${LABEL_SINCE === '' ? '' : ' AND l.labeled_at >= ?'}
         ORDER BY l.labeled_at, d.ts`,
     )
-    .all();
+    .all(...(LABEL_SINCE === '' ? [] : [LABEL_SINCE]));
   db.close();
   sample = rows.slice(0, N).map((r, i) => ({
     id: i + 1,

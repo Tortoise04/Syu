@@ -7,7 +7,7 @@
 - 协议端：NapCat（OneBot v11 正向 WebSocket，默认 `ws://127.0.0.1:3002`）
 - 本地模型：Ollama（`/api/chat`，示例 `qwen3:8b`）
 - 终审：DeepSeek 兼容接口（默认 `deepseek-chat`），Key 只从 `.env` 读
-- 管理端：本机控制台 `http://127.0.0.1:8789`（只监听回环）
+- 管理端：本机控制台 `http://127.0.0.1:8790`（只监听回环）
 
 ## 目录
 
@@ -150,7 +150,7 @@ cp .env.example .env                    # 填群号、主人 QQ、DeepSeek Key
 cp config.example.json config.json      # 填词表、端点、阈值（真实词表不进仓库）
 npm run check                           # tsc --noEmit，应为 0 错
 npm start                               # 起守卫机器人
-npm run console                         # 另一个终端：控制台 http://127.0.0.1:8789
+npm run console                         # 另一个终端：控制台 http://127.0.0.1:8790
 npm run stats                           # 只读判定记录，生成看板 data/stats/看板.html（可用 --from= --to= 限定日期）；控制台顶部「统计看板」按钮打开的是同一页
 ```
 

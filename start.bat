@@ -5,7 +5,7 @@ rem no delayed expansion. cmd.exe mis-parses UTF-8 text and LF-only files.
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-set "PORT=8789"
+set "PORT=8790"
 set "BASE=http://127.0.0.1:%PORT%/"
 set "NODE=D:\support\node\node.exe"
 if not exist "%NODE%" set "NODE="

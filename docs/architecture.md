@@ -30,7 +30,7 @@ Syu 做一件事：**在 QQ 群里按群规判断某条消息该不该处置，�
 │                              │                    │
 │                              ├─→ Ollama 127.0.0.1:11434（粗筛）
 │                              └─→ DeepSeek API（终审）
-│  控制台 127.0.0.1:8789（同机浏览器）                │
+│  控制台 127.0.0.1:8790（同机浏览器）                │
 └───────────────────────────────────────────────────┘
         ▲ Syncthing（代码与文档双向同步）
         ▼
@@ -39,7 +39,7 @@ Syu 做一件事：**在 QQ 群里按群规判断某条消息该不该处置，�
 └───────────────────────────────────────────────────┘
 ```
 
-端口分工：`3001` 是同机另一个机器人（Dyu）的 NapCat，`3002` 是本机器人的 NapCat 正向 WS，`8789` 是控制台。三个端口都在代码与 `.env.example` 注释里对得上。
+端口分工：`3001` 是同机另一个机器人（Dyu）的 NapCat，`3002` 是本机器人的 NapCat 正向 WS，`8790` 是控制台（`8789` 被 Talkio 的控制台占用，`8788` 是 Dyu 的控制台）。三个端口都在代码与 `.env.example` 注释里对得上。
 
 三个外部依赖都可替换：NapCat 换成任何 OneBot v11 实现；Ollama 换成任何 `/api/chat` 兼容端点；DeepSeek 换成任何 OpenAI 兼容 `/chat/completions`。换端点只改 `config.json` 的 `screen.baseUrl` / `judge.baseUrl`。
 
@@ -104,7 +104,7 @@ pipeline.handleMessage()
 ```
 index ─→ config, state, onebot, guard/pipeline, collect, inbox, console?（否）
 guard/pipeline ─→ rules, screen, judge, action, level, sample, record, sent, learn, silentSex, types
-console/server ─→ state(只读 snapshot), config, procs, envFile, watchdog, qrArchive, stats（看板）
+console/server ─→ state(只读 snapshot), config, procs, envFile, watchdog, qrArchive, stats（看板）, jsonl（按需读）
 scripts/build-db.mjs、labels.mjs ─→ decisions ─→ guard/level（impactOf）、types   ← 运行时没人 import decisions
 scripts/stats.mjs ─→ stats ─→ embedJson   ← console/server 也用 stats；守卫进程（index）不 import 它
 ```
@@ -246,6 +246,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | 不杀错进程 | 只按 `ExecutablePath` 前缀匹配 `napcatDir` / `qqPath`，绝不 `taskkill /IM QQ.exe` |
 | 停止不被反拉 | `napcat/stop` 与 `bot/stop` 先 `watchdog.setArmed(false)`，否则 90 秒后看守把刚停的又拉起来 |
 | 二维码不外泄 | `qrArchive.ts` 只保留最近 20 张，5 秒轮询归档；扫码即等于登录 |
+| 大文件按需读 | `violations.jsonl` 已 120MB+：feed 尾部窗口读、会话增量折叠、其余签名缓存，`/api/state` 5s TTL；页面轮询只在标签页可见时发。没有人访问就什么都不算（方案 §23） |
 
 路由：
 
@@ -259,7 +260,7 @@ sampleRoll(key) = parseInt(sha1(`${groupId}:${messageId}:${SALT}`).slice(0,8), 1
 | POST | `/api/params` `/api/config` | 参数与配置写回（`.env` 原子写：`.env.tmp` → rename，只动 `GUARD_GROUP_IDS` / `OWNER_QQ` / `GUARD_GROUP_OWNERS` 三行） |
 | POST | `/api/napcat/{start,stop,restart}` `/api/bot/{start,stop,restart}` `/api/watchdog/{arm,disarm}` | 作业 |
 
-未定义动作返回 404 `没有这个动作：<action>`。看门狗：NapCat 掉线 90 秒自动拉起，`armed` 可解除。
+未定义动作返回 404 `没有这个动作：<action>`。看门狗：NapCat 掉线约 100–120 秒自动拉起（探活超时 10s × 3 周期；事件循环繁忙时该次超时不计入离线，防止控制台把自己饿死误杀在线 NapCat），`armed` 可解除。
 
 ## 11. 配置与热加载
 

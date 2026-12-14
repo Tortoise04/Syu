@@ -156,7 +156,7 @@
   try {
     var DATA = JSON.parse(document.getElementById('data').textContent);
     var ITEMS = DATA.items;
-    var BATCH = DATA.source.replace(/[^0-9]/g, '').slice(-8) || 'v1';
+    var BATCH = DATA.source.replace(/\.csv$/i, '').replace(/[^0-9A-Za-z\u4e00-\u9fa5]+/g, '_') + '_' + ITEMS.length;
     var NL = String.fromCharCode(10);
     // 2026-11-27：按钮从旧四档换成后果级（旧四档是哪四个见方案 §19）；data-tier 仍是 0–3，导出的「人工档位」不变
     var TIER_NAME = ['无违规', '氛围', '伤人', '炸群'];
@@ -299,10 +299,11 @@
     });
 
     function resultsCsv() {
-      var lines = ['编号,现判档位,时间,群号,QQ,昵称,消息ID,原话,条款,置信度,人工档位,人工备注'];
+      var lines = ['编号,现判档位,时间,群号,QQ,昵称,消息ID,原话,条款,置信度,判定理由,是否送云,模型后果级,人工档位,人工备注'];
       ITEMS.forEach(function (it) {
         var rec = store[it.id];
         var cells = [it.id, it.t, it.ts, it.g, it.qq, it.nick, it.mid, it.x, it.rule, it.c,
+          it.why || '', it.sent || '', it.imp || '',
           rec ? rec.tier : '', rec ? rec.note : ''];
         lines.push(cells.map(function (c) {
           var s = String(c == null ? '' : c);

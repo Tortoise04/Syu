@@ -1979,7 +1979,8 @@
 
   /* ---------- 启动与轮询 ---------- */
   refreshState().then(loadConfig).then(refreshParams).then(refreshConvs).then(refreshFeed).then(refreshLogs);
-  setInterval(refreshState, 2000);
+  /* 轮询只在标签页可见时跑：没人看就什么都不请求（2026-12-06 控制台拖垮主程序事件） */
+  setInterval(() => { if (document.visibilityState === 'visible') refreshState(); }, 2000);
   setInterval(() => { if (document.visibilityState === 'visible') refreshLogs(); }, 3000);
   setInterval(() => {
     if (document.visibilityState === 'visible' && el('fAuto').checked) refreshFeed();
@@ -1987,6 +1988,14 @@
   setInterval(() => {
     if (document.visibilityState === 'visible') refreshConvs();
   }, 10000);
+  /* 切回可见时立刻补一轮，不用等下一个周期 */
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    refreshState();
+    refreshLogs();
+    refreshConvs();
+    if (el('fAuto').checked) refreshFeed();
+  });
 
   /* ---------- 参数抽屉 ---------- */
   function openDrawer() {

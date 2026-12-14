@@ -174,6 +174,8 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
   const recoveryMs = opts.recoveryMs ?? 60_000;
   const maxRestartsPerHour = Math.max(1, opts.maxRestartsPerHour ?? 6);
   const statePath = join(opts.consoleDir, 'watchdog.json');
+  /** 事件循环延迟超过这个值就算「控制台自己在忙」，探活超时不计入离线 */
+  const LOOP_BUSY_MS = 1000;
 
   const persisted: Persisted = (() => {
     try {
@@ -292,7 +294,7 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
       let lastError = '';
       while (Date.now() < deadline) {
         await sleep(3000);
-        const probe = await probeLogin(opts.wsUrl, opts.token);
+        const probe = await probeLogin(opts.wsUrl, opts.token, 10_000);
         if (probe.online) {
           consecutiveOffline = 0;
           wasOnline = true;
@@ -311,7 +313,7 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
       record('recovery-timeout', lastError);
       await alertAll(
         '【Syu】NapCat 已重启，但 ' + Math.round(recoveryMs / 1000) + ' 秒内没登录上：' + lastError
-          + '\n大概率是登录票据失效，需要扫码登录（控制台 http://127.0.0.1:8789/ 的二维码页，或附件里的码）。',
+          + '\n大概率是登录票据失效，需要扫码登录（控制台 http://127.0.0.1:8790/ 的二维码页，或附件里的码）。',
         qr,
       );
       graceUntil = Date.now() + 5 * 60_000;
@@ -334,9 +336,25 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
     const napcatRunning = procs.length > 0;
     if (napcatRunning) persisted.everSawRunning = true;
 
+    // 探活超时放宽到 10 秒：控制台接口整读大文件会占住事件循环，
+    // 3 秒太短会把「自家接口忙」误判成「NapCat 离线」（2026-12-06 误杀事件）。
     const probe = napcatRunning
-      ? await probeLogin(opts.wsUrl, opts.token)
+      ? await probeLogin(opts.wsUrl, opts.token, 10_000)
       : { online: false as const, error: 'NapCat 进程不在' };
+
+    // 事件循环繁忙保护：探活失败时测一下循环延迟，明显被饿住就不计入离线。
+    // 代价是真掉线的识别会慢几十秒，换来的是不再误杀一个其实在线的 NapCat。
+    if (!probe.online && napcatRunning) {
+      const lagStart = Date.now();
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      const lagMs = Date.now() - lagStart;
+      if (lagMs > LOOP_BUSY_MS) {
+        log.warn('[watchdog] 探活失败（' + (probe.error ?? '') + '），但事件循环繁忙 lag=' + lagMs + 'ms，本次不计入离线');
+        return;
+      }
+    }
 
     if (probe.online) {
       if (!wasOnline) {

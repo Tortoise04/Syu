@@ -189,6 +189,12 @@ group(6, 'extractMessage');
 
   const s6 = extractMessage('', '[CQ:image,file=b.png]');
   eq(s6.images, ['b.png'], '6m 空 message 时回退 raw_message');
+
+  const s7 = extractMessage('', '[CQ:forward,id=abc123]');
+  eq(s7.forwardIds, ['abc123'], '6n CQ 字符串 forward 取到 id');
+
+  const s8 = extractMessage([{ type: 'forward', data: { id: 42 } }]);
+  eq(s8.forwardIds, ['42'], '6o forward 段 id 归一成字符串');
 }
 
 // ---------------------------------------------------------------- 7) 豁免

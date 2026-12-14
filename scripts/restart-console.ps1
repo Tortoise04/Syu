@@ -1,7 +1,7 @@
-# Restart ONLY the SYU guard console (port 8789).
-# Safety: the process is killed only when it owns port 8789 AND its command line
+# Restart ONLY the SYU guard console (port 8790).
+# Safety: the process is killed only when it owns port 8790 AND its command line
 # runs src\console\server.ts. Anything else on that port is reported, never killed.
-param([int]$Port = 8789)
+param([int]$Port = 8790)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

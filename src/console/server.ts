@@ -21,6 +21,14 @@ import {
 } from './procs.ts';
 import { startQrArchive } from './qrArchive.ts';
 import { detectQuickAccount, startWatchdog } from './watchdog.ts';
+import {
+  createConvIndex,
+  foldConv,
+  readJsonlCached as readJsonl,
+  readJsonlTail,
+  updateConvIndex,
+  type ConvAgg,
+} from './jsonl.ts';
 
 setLogLevel('info');
 
@@ -175,25 +183,22 @@ interface MessageItem {
   kind?: string;
 }
 
-/** 读 jsonl：文件不在、某行坏了都只跳过，不抛错 */
-function readJsonl(file: string): unknown[] {
-  let text = '';
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch {
-    return [];
+/**
+ * /api/state 的结果缓存（5 秒）：页面每 2 秒轮询一次，但 PowerShell 查进程 +
+ * WS 探活没必要那么勤；5 秒内的重复请求直接给上次结果（now/uptimeSec 刷新）。
+ * 被动捷径：没有人来问就什么都不算。
+ */
+const STATE_TTL_MS = 5000;
+let stateCache: { at: number; value: Record<string, unknown> } | null = null;
+
+async function buildStateCached(): Promise<Record<string, unknown>> {
+  const now = Date.now();
+  if (stateCache !== null && now - stateCache.at < STATE_TTL_MS) {
+    return { ...stateCache.value, now, uptimeSec: Math.round((now - startedAt) / 1000) };
   }
-  const out: unknown[] = [];
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed === '') continue;
-    try {
-      out.push(JSON.parse(trimmed) as unknown);
-    } catch {
-      /* 断电写了半行之类：跳过这行，别让整页挂掉 */
-    }
-  }
-  return out;
+  const value = await buildState();
+  stateCache = { at: now, value };
+  return value;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -405,47 +410,54 @@ function convKeyOf(item: Record<string, unknown>): string {
   return 'group:' + num(item.groupId, 0);
 }
 
-/** 收（violations）+ 发（sent.jsonl 全部）合并成一条时间流，按 ts 升序。 */
-function collectFeedItems(): Record<string, unknown>[] {
+/**
+ * conv = all 取全量；group:<id> / dm:<qq> 取单个会话。先过滤再取最近 limit 条。
+ * violations 走尾部窗口读（最多凑 limit 条 recv 就够，窗口不够自动扩大）；
+ * sent.jsonl 只有 1MB 级，走签名缓存全量读。合并后 slice(-limit) 与旧全量实现逐条相等：
+ * 尾窗口里的 recv 是全文件最新的 limit+ 条，合并切片只会用到其中最新的那部分。
+ */
+function buildFeed(limit: number, conv = 'all'): Record<string, unknown>[] {
   const sentByMessage = sentByMessageMap();
   const items: Record<string, unknown>[] = [];
-  for (const raw of readJsonl(join(dataDir, 'violations.jsonl'))) {
-    const rec = asRecord(raw);
-    if (rec === undefined || typeof rec.messageId !== 'number') continue;
-    items.push({ type: 'recv', ...violationToItem(rec, sentByMessage) });
+  // 私聊会话里不会有 recv（判定记录全是群消息），dm: 时跳过 violations
+  if (!conv.startsWith('dm:')) {
+    const gid = conv.startsWith('group:') ? Number(conv.slice('group:'.length)) : null;
+    const recs = readJsonlTail(
+      join(dataDir, 'violations.jsonl'),
+      limit,
+      (rec) => typeof rec.messageId === 'number' && (gid === null || num(rec.groupId, 0) === gid),
+    );
+    for (const rec of recs) items.push({ type: 'recv', ...violationToItem(rec, sentByMessage) });
   }
   for (const raw of readJsonl(join(dataDir, 'sent.jsonl'))) {
     const rec = asRecord(raw);
     if (rec === undefined) continue;
-    items.push({ type: 'sent', ...sentToItem(rec) });
+    const item: Record<string, unknown> = { type: 'sent', ...sentToItem(rec) };
+    if (conv !== 'all' && convKeyOf(item) !== conv) continue;
+    items.push(item);
   }
   items.sort((a, b) => (String(a.ts) < String(b.ts) ? -1 : String(a.ts) > String(b.ts) ? 1 : 0));
-  return items;
-}
-
-/** conv = all 取全量；group:<id> / dm:<qq> 取单个会话。先过滤再取最近 limit 条。 */
-function buildFeed(limit: number, conv = 'all'): Record<string, unknown>[] {
-  const items = collectFeedItems();
-  const picked = conv === 'all' ? items : items.filter((it) => convKeyOf(it) === conv);
-  return picked.slice(-limit);
+  return items.slice(-limit);
 }
 
 const CONV_RE = /^(group|dm):\d+$/;
 
-/** 会话列表：每个群 / 每个私聊对象一条，带条数与最后一条时间，按最后时间倒序。 */
+/** violations 的会话索引：增量折叠，只读追加部分（jsonl.ts；内部状态模块级单例） */
+const convIndex = createConvIndex();
+
+/**
+ * 会话列表：每个群 / 每个私聊对象一条，带条数与最后一条时间，按最后时间倒序。
+ * recv 侧走增量索引（count 仍是全量条数，口径不变）；sent 侧每次全量折叠（文件小）。
+ */
 function buildConversations(): Record<string, unknown>[] {
-  const map = new Map<string, { key: string; count: number; lastTs: string; lastText: string }>();
-  for (const it of collectFeedItems()) {
-    const key = convKeyOf(it);
-    const ts = str(it.ts, '');
-    const text = (String(it.type) === 'recv' ? '收到：' : '发出：') + str(it.text, '');
-    const hit = map.get(key);
-    if (hit === undefined) {
-      map.set(key, { key, count: 1, lastTs: ts, lastText: text });
-    } else {
-      hit.count += 1;
-      if (ts >= hit.lastTs) { hit.lastTs = ts; hit.lastText = text; }
-    }
+  const base = updateConvIndex(convIndex, join(dataDir, 'violations.jsonl'));
+  const map = new Map<string, ConvAgg>();
+  for (const [key, agg] of base) map.set(key, { ...agg });
+  for (const raw of readJsonl(join(dataDir, 'sent.jsonl'))) {
+    const rec = asRecord(raw);
+    if (rec === undefined) continue;
+    const item = sentToItem(rec);
+    foldConv(map, convKeyOf({ type: 'sent', ...item }), item.ts, '发出：', item.text);
   }
   const out: Record<string, unknown>[] = [];
   for (const { key, count, lastTs, lastText } of map.values()) {
@@ -791,7 +803,7 @@ const server = createServer((req, res) => {
   }
 
   if (method === 'GET' && path === '/api/state') {
-    buildState().then(
+    buildStateCached().then(
       (state) => sendJson(res, 200, state),
       (err: Error) => sendJson(res, 500, { ok: false, error: err.message }),
     );

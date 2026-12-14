@@ -24,6 +24,8 @@ import {
 } from './rules.ts';
 import type { SampleDraw, SampleKind, SampleRates } from './sample.ts';
 import { DEFAULT_SAMPLE_RATES, describeDraw, drawSample, rateFor } from './sample.ts';
+import { normalizeOcrText } from './ocr.ts';
+import { parseForwardNodes, renderForward } from './forward.ts';
 import type { MessageEvent } from '../onebot/types.ts';
 import type { StateStore } from '../state.ts';
 import type { SilentSexConfig } from './silentSex.ts';
@@ -73,6 +75,37 @@ export interface PipelineDeps {
   caps?: Record<string, number>;
   /** 色情静默闸门（guard.silentSex）：不传用内置默认（R7 + REDLINE） */
   silentSex?: SilentSexConfig;
+  /**
+   * 图片 OCR（方案 §24，2026-12-12）：不传 = 不做 OCR（测试/关闭）。
+   * maxTextLen 是「图 + 短文字」的界：文字层去掉占位符后超过它就不 OCR（图配长文，OCR 不划算）。
+   */
+  ocr?: OcrDep;
+  /**
+   * 合并转发展开（方案 §25，2026-12-12）：不传 = 不展开（转发只留 `[forward]` 占位）。
+   * fetch 由上层接到 OneBot 的 get_forward_msg；失败返回 null，不抛。
+   */
+  forward?: ForwardDep;
+}
+
+export interface OcrDep {
+  maxTextLen: number;
+  run(images: string[]): Promise<{
+    texts: string[];
+    engine: string;
+    ms: number;
+    degraded: boolean;
+    detail?: string;
+  }>;
+}
+
+export interface ForwardDep {
+  fetch(id: string): Promise<unknown | null>;
+  /** 一条转发最多渲染多少条节点 */
+  maxNodes: number;
+  /** 渲染文本字数上限 */
+  maxChars: number;
+  /** 转发里最多取几张图送 OCR/终审 */
+  maxImages: number;
 }
 
 export interface PipeContext {
@@ -196,11 +229,83 @@ function extractFor(ev: MessageEvent): Extracted {
     time: Number(ev.time),
     text: parsed.text,
     images: parsed.images,
+    forwardIds: parsed.forwardIds,
     isTarget: false,
   };
   const out: Extracted = { item };
   if (parsed.replyId !== undefined) out.replyId = parsed.replyId;
   return out;
+}
+
+const OCR_MARK = '[图片文字]';
+
+/**
+ * 图片 OCR（方案 §24，2026-12-12）：纯图或「图 + 短文字」才认字。
+ * 认到的文字追加进 item.text——环形缓冲里是同一个对象引用，判定上下文同步可见；
+ * ocrText 另存一份进记录，读的一侧能分清原文与图里认出来的。
+ * 失败只报 degraded，不在这里下任何判定结论。
+ */
+async function runOcrFor(item: ContextItem, deps: PipelineDeps): Promise<{ tried: boolean; failed: boolean }> {
+  const dep = deps.ocr;
+  if (dep === undefined || item.images.length === 0) return { tried: false, failed: false };
+  const bare = item.text.replaceAll('[image]', '').replace(/\[at:[^\]]*\]/g, '').trim();
+  if (bare.length > dep.maxTextLen) return { tried: false, failed: false };
+
+  let res: Awaited<ReturnType<OcrDep['run']>>;
+  try {
+    res = await dep.run(item.images);
+  } catch (err) {
+    res = { texts: [], engine: 'none', ms: 0, degraded: true, detail: errText(err) };
+  }
+  const text = res.texts
+    .map((t) => normalizeOcrText(t))
+    .filter((t) => t !== '')
+    .join('\n')
+    .trim();
+  if (text !== '') {
+    item.ocrText = text;
+    item.text = `${item.text} ${OCR_MARK} ${text}`.trim();
+  }
+  return { tried: true, failed: res.degraded && text === '' };
+}
+
+/**
+ * 合并转发展开（方案 §25）：把 `[forward]` 展开成「昵称：内容」，节点里的图片塞进
+ * item.images 交给 OCR。只展开一层；取不到就保留原占位符，返回 failed 由调用方记 degraded。
+ */
+async function expandForwardFor(
+  item: ContextItem,
+  deps: PipelineDeps,
+): Promise<{ tried: boolean; ok: boolean; failed: boolean }> {
+  const dep = deps.forward;
+  const ids = item.forwardIds ?? [];
+  if (dep === undefined || ids.length === 0) return { tried: false, ok: false, failed: false };
+
+  const parts: string[] = [];
+  const images: string[] = [];
+  let ok = false;
+  for (const id of ids.slice(0, 2)) {
+    let raw: unknown | null = null;
+    try {
+      raw = await dep.fetch(id);
+    } catch {
+      raw = null;
+    }
+    if (raw === null) continue;
+    const nodes = parseForwardNodes(raw);
+    if (nodes.length === 0) continue;
+    const rendered = renderForward(nodes, { maxNodes: dep.maxNodes, maxChars: dep.maxChars });
+    ok = true;
+    if (rendered.text !== '') parts.push(rendered.text);
+    for (const img of rendered.images) if (!images.includes(img)) images.push(img);
+  }
+
+  if (!ok) return { tried: true, ok: false, failed: true };
+  if (parts.length > 0) item.text = `${item.text} ${parts.join(' ')}`.trim();
+  for (const img of images.slice(0, Math.max(0, dep.maxImages))) {
+    if (!item.images.includes(img)) item.images.push(img);
+  }
+  return { tried: true, ok: true, failed: false };
 }
 
 function exempted(ev: MessageEvent, deps: PipelineDeps): boolean {
@@ -248,6 +353,8 @@ interface RecordMeta {
   messageId: number;
   channel: Channel;
   text: string;
+  /** 图片 OCR 认出来的文字（方案 §24）；没跑 OCR 或没认到字就没有 */
+  ocrText?: string;
   keywords: string[];
   /** 只有走了送云抽签的通道才有；必判/举报/只记录词不写 */
   sample?: SampleDraw;
@@ -284,6 +391,7 @@ function recordOf(meta: RecordMeta, decision: Decision, extraRules: RuleId[], no
     rec.sampleRate = meta.sample.rate;
   }
   if (meta.span !== undefined) rec.span = meta.span;
+  if (meta.ocrText !== undefined) rec.ocrText = meta.ocrText;
   return rec;
 }
 
@@ -333,6 +441,7 @@ function flatResult(args: FlatArgs): PipeResult {
     keywords: args.hits.map((h) => h.word),
   };
   if (args.sample !== undefined) meta.sample = args.sample;
+  if (args.target.ocrText !== undefined) meta.ocrText = truncate(args.target.ocrText, TEXT_MAX);
   const rec = recordOf(meta, decision, [], clockOf(args.deps));
   // 线索字段：粗筛猜的条款/可疑度，供事后看「为什么这条被标可疑」，不参与判定与文案
   if (args.hintRule !== undefined) rec.hintRule = args.hintRule;
@@ -458,6 +567,7 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
     keywords: hits.map((h) => h.word),
   };
   if (args.sample !== undefined) meta.sample = args.sample;
+  if (target.ocrText !== undefined) meta.ocrText = truncate(target.ocrText, TEXT_MAX);
   // 拆词（2026-11-02）：云端指回的那段原话跟着记录走，举报受理后据此补词表
   if (!judged.degraded && typeof judged.span === 'string' && judged.span.trim().length > 0) {
     meta.span = judged.span.trim();
@@ -606,6 +716,13 @@ export async function handleMessage(
   // 也就不进当日计数；只有「艹你妈」这类家庭辱骂照判。
   if (isCasualCaoTalk(extracted.item.text)) return { decision: null };
 
+  // 2d) 合并转发（方案 §25）：先展开内容再 OCR，图里的字、转发里的字都进同一套判定。
+  const fwd = await expandForwardFor(extracted.item, deps);
+
+  // 2e) 图片 OCR（方案 §24）：纯图 / 图+短文字先认字，认到的文字并入本条 text，
+  //     后面走的是同一套关键词→粗筛→云终审，不另开判定口径。
+  const ocr = await runOcrFor(extracted.item, deps);
+
   const target: ContextItem = { ...extracted.item, isTarget: true };
   const text = scanTextFor(extracted, ctx.ring);
   const found = scan(text, deps.rules.table, { linkWhitelist: deps.rules.linkWhitelist });
@@ -683,9 +800,24 @@ export async function handleMessage(
     });
   }
 
-  // 4b) 纯图片消息：文本层只剩 [image] / [at:…] 占位符，没有可判内容。
-  //     不跑本地粗筛（模型只能对占位符瞎猜条款），也不识图（非必要不识图），只落 0 级记录。
-  if (text.replaceAll('[image]', '').replace(/\[at:[^\]]*\]/g, '').trim().length === 0) {
+  // 4b) 文本层只剩占位符（[image] / [forward] / [at:…]），且 OCR 也没认到字：
+  //     不跑本地粗筛（模型只能对占位符瞎猜条款），只落 0 级记录。
+  //     OCR/转发展开失败要标 degraded，不能被误当成「没字 = 干净」。
+  const stripped = text
+    .replaceAll('[image]', '')
+    .replaceAll('[forward]', '')
+    .replace(/\[at:[^\]]*\]/g, '')
+    .trim();
+  if (stripped.length === 0) {
+    const why = fwd.failed
+      ? '转发消息展开失败，只记录'
+      : fwd.tried && fwd.ok
+        ? '转发消息展开后无可判文字，只记录'
+        : text.includes('[forward]')
+          ? '转发消息未展开（无展开通道），只记录'
+          : ocr.tried
+            ? `纯图片消息，图片 OCR ${ocr.failed ? '失败/超时' : '未提取到文字'}，只记录`
+            : '纯图片消息，文本层无可判内容，只记录';
     return flatResult({
       ev,
       deps,
@@ -695,8 +827,8 @@ export async function handleMessage(
       text,
       rule: 'OTHER',
       confidence: 0,
-      reason: '纯图片消息，文本层无可判内容，只记录',
-      degraded: false,
+      reason: why,
+      degraded: fwd.failed || ocr.failed,
     });
   }
 
