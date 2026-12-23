@@ -300,6 +300,11 @@ export function importViolationRecords(
       }
       const rec = raw as Partial<ViolationRecord>;
       stats.seen += 1;
+      // 当前判例库仍属 V1。未来条款同号不同义，不能污染 V1 检索或触发旧兜底。
+      if (rec.rulesVersion != null && rec.rulesVersion !== 'v1') {
+        stats.badRow += 1;
+        continue;
+      }
       // 先落成布尔再用：下面写库还要用它；在上面直接比较 rec.degraded 会把类型收窄，后面再比就成了多余比较
       const degraded = rec.degraded === true;
       if (degraded) {

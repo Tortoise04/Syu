@@ -176,6 +176,8 @@ npm run stats                           # 只读判定记录，生成看板 data
 | `node scripts/test-db.mjs` | 判定库：导入条件、幂等、后果级回填、人工结论优先、CSV 解析、落成单个文件 |
 | `node scripts/stats.mjs` | 判定看板：只读 `violations.jsonl` / `sent.jsonl`，按日 / 周 / 月汇总正常放行、可疑、送审、各档与漏审五小类，生成单文件看板（`--from=` / `--to=` / `--out=`）。控制台的 `/stats` 用的是同一套口径（`src/stats.ts`） |
 | `node scripts/test-stats.mjs` | 看板统计：每条记录只落一类且相加等于记录数、漏审五小类、预算拦截来源、日周月相加一致、页面内嵌数据可解析、控制台生成函数的缓存 |
+| `node scripts/test-eval-offline.mjs` | M4.4 离线评测工具自测：合成数据与假 fetch，不联网、不写生产数据（7 组） |
+| `node scripts/eval-offline.mjs --dataset=<本地数据集.jsonl> --stage=pipeline --out=<非同步本地明细.json>` | M4.4 离线评测：默认只看数据集里的 recorded 回放，不联网；`--screen=ollama` 才调本机模型，`--judge=cloud` 必须显式带 `--allow-cloud --max-cloud-calls=N`；字段与口径见脚本头与方案 §28.2 |
 
 本机实测（2026-11-27，Node v24.19.0）：
 

@@ -1,4 +1,5 @@
 import type { RuleId, ScreenResult } from './types.ts';
+import { beginStage, failedOutcome, readOllamaMetrics, type PerfRow } from './perf.ts';
 
 /**
  * 本地粗筛客户端：打 Ollama 的 /api/chat。
@@ -23,19 +24,28 @@ const RULE_IDS: readonly RuleId[] = [
 
 const RULE_SET: ReadonlySet<string> = new Set<string>(RULE_IDS);
 
+export type ScreenOutputFormat = 'full' | 'short';
+
 export type ScreenerOptions = {
+  parseScreen?: (raw: string, target: string) => ScreenResult;
   baseUrl: string;
   model: string;
   enabled: boolean;
   timeoutMs: number;
   /** gated 词的「本地确认」超时（开思考链，慢 2–4 倍），缺省 30000 */
   gatedTimeoutMs?: number;
+  /** M4.4 离线实验用：覆盖系统提示词；不传仍用 S1 的 SYSTEM_PROMPT */
+  systemPrompt?: string;
+  /** M4.4 离线实验用：粗筛上下文最多取最近几条；缺省 10 */
+  contextLimit?: number;
+  /** M4.4 离线实验用：short 走独立严格解析；缺省 full，线上口径不变 */
+  outputFormat?: ScreenOutputFormat;
 };
 
 /** 粗筛只允许这两态；unknown 由客户端在解析失败时给出，不由模型给出 */
 type ModelVerdict = 'clean' | 'suspicious';
 
-const SYSTEM_PROMPT = [
+export const SYSTEM_PROMPT = [
   '你是 QQ 群消息的本地粗筛器，只决定要不要送云端终审，不下结论。',
   '群规条款：',
   'REDLINE 红线（毒品/诈骗跑分/色情交易/军火炸药）',
@@ -84,6 +94,36 @@ const SYSTEM_PROMPT = [
   '只输出一个 JSON 对象，不要解释、不要代码围栏、不要多余文字：',
   '{"verdict":"clean 或 suspicious","rule":"REDLINE|R3|R4|R5|R6|R7|R8|R9|R10|R11|OTHER","score":0.0 到 1.0,"evidence":"逐字引用的违规片段，没有就空字符串","reason":"30 字以内，违反了哪条、对谁"}',
 ].join('\n');
+
+/**
+ * M4.4 候选短输出解析器（评测方案 §4.2）：与 full 输出分开，不共用证据闸门。
+ * 正常只输出 {"risk":false}；可疑给 risk=true、粗类别 category 和必须能在目标消息里
+ * 逐字核对的 evidence。结构不对或证据核对失败一律返回 unknown/degraded，绝不回落 clean。
+ */
+export type ShortScreenParse =
+  | { ok: true; result: ScreenResult }
+  | { ok: false; detail: string };
+
+export function parseShortScreenOutput(content: string, targetText: string): ShortScreenParse {
+  const parsed = extractJsonObject(content);
+  if (parsed === null) return { ok: false, detail: '粗筛短输出不是合法 JSON' };
+  const risk = parsed['risk'];
+  if (typeof risk !== 'boolean') return { ok: false, detail: `粗筛短输出 risk 非法：${String(risk)}` };
+  if (!risk) return { ok: true, result: { verdict: 'clean', degraded: false } };
+
+  const evidence = typeof parsed['evidence'] === 'string' ? parsed['evidence'].trim() : '';
+  if (evidence.length === 0) return { ok: false, detail: '粗筛短输出 risk=true 但缺证据' };
+  if (!targetText.includes(evidence)) {
+    return { ok: false, detail: '粗筛短输出证据无法在目标消息中核对' };
+  }
+  const category = typeof parsed['category'] === 'string' ? parsed['category'].trim() : '';
+  if (category.length === 0) return { ok: false, detail: '粗筛短输出 risk=true 但缺粗类别' };
+
+  const result: ScreenResult = { verdict: 'suspicious', evidence, degraded: false };
+  if (RULE_SET.has(category)) result.rule = category as RuleId;
+  result.reason = category.slice(0, 30);
+  return { ok: true, result };
+}
 
 /** B 结构闸门：suspicious 必须给出条款与逐字证据，否则降级 clean（2026-11-02 用户拍板） */
 export function applyEvidenceGate(
@@ -140,14 +180,26 @@ export class Screener {
   #timeoutMs: number;
   #gatedTimeoutMs: number;
   #degraded: boolean;
+  #systemPrompt: string;
+  #contextLimit: number;
+  #outputFormat: ScreenOutputFormat;
+  #parseScreen: ScreenerOptions['parseScreen'];
 
   constructor(opts: ScreenerOptions) {
     this.#baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.#model = opts.model;
     this.#enabled = opts.enabled;
+    this.#parseScreen = opts.parseScreen;
     this.#timeoutMs = opts.timeoutMs;
     this.#gatedTimeoutMs = opts.gatedTimeoutMs ?? 30000;
     this.#degraded = !opts.enabled;
+    this.#systemPrompt = opts.systemPrompt ?? SYSTEM_PROMPT;
+    const contextLimit = opts.contextLimit ?? 10;
+    if (!Number.isInteger(contextLimit) || contextLimit < 0) {
+      throw new RangeError('Screener: contextLimit 必须是非负整数，收到 ' + String(contextLimit));
+    }
+    this.#contextLimit = contextLimit;
+    this.#outputFormat = opts.outputFormat === 'short' ? 'short' : 'full';
   }
 
   /** true = 降级模式（本地模型没开/超时/报错/输出非法），上层必须写进判定记录 */
@@ -183,13 +235,19 @@ export class Screener {
   async screen(
     text: string,
     context: string[],
-    opts?: { think?: boolean; timeoutMs?: number },
+    opts?: { think?: boolean; timeoutMs?: number; quote?: string },
   ): Promise<ScreenResult> {
     if (!this.#enabled) {
       this.#degraded = true;
       return { verdict: 'unknown', degraded: true, detail: '粗筛未启用（enabled=false），走降级路径' };
     }
 
+    const timing = beginStage(opts?.think === true ? 'gated' : 'screen');
+    const perf = timing?.row;
+    if (perf) {
+      perf.think = opts?.think === true;
+      perf.verdict = 'unknown';
+    }
     try {
       const res = await fetch(`${this.#baseUrl}/api/chat`, {
         method: 'POST',
@@ -203,8 +261,8 @@ export class Screener {
           think: opts?.think === true,
           options: { temperature: 0 },
           messages: [
-            { role: 'system', content: SYSTEM_PROMPT },
-            { role: 'user', content: buildUserContent(text, context) },
+            { role: 'system', content: this.#systemPrompt },
+            { role: 'user', content: buildUserContent(text, context, perf, this.#contextLimit, opts?.quote) },
           ],
         }),
         signal: AbortSignal.timeout(
@@ -213,16 +271,47 @@ export class Screener {
       });
 
       if (!res.ok) {
+        if (perf) perf.outcome = 'http';
         this.#degraded = true;
         return { verdict: 'unknown', degraded: true, detail: `粗筛 HTTP ${res.status}` };
       }
 
       const body = asRecord(await res.json());
+      if (perf) {
+        perf.outcome = 'invalid'; // 后续任意格式校验提前返回都是 invalid
+        readOllamaMetrics(perf, body);
+      }
       const message = asRecord(body?.['message']);
       const content = message?.['content'] ?? body?.['response'];
       if (typeof content !== 'string') {
         this.#degraded = true;
         return { verdict: 'unknown', degraded: true, detail: '粗筛响应里没有 message.content' };
+      }
+
+      if (this.#parseScreen) {
+        const result: ScreenResult = body?.done_reason === 'length' || body?.done === false
+          ? { verdict:'unknown', degraded:true, detail:'粗筛响应不完整' }
+          : this.#parseScreen(content, text.slice(0, 1000));
+        this.#degraded = result.degraded;
+        if (perf) {
+          perf.verdict = result.verdict;
+          if (!result.degraded) perf.outcome = 'ok';
+        }
+        return result;
+      }
+
+      if (this.#outputFormat === 'short') {
+        const short = parseShortScreenOutput(content, text);
+        if (!short.ok) {
+          this.#degraded = true;
+          return { verdict: 'unknown', degraded: true, detail: short.detail };
+        }
+        this.#degraded = false;
+        if (perf) {
+          perf.outcome = 'ok';
+          perf.verdict = short.result.verdict;
+        }
+        return short.result;
       }
 
       const parsed = extractJsonObject(content);
@@ -266,28 +355,42 @@ export class Screener {
       if (evidence !== '') result.evidence = evidence;
       if (reason !== '') result.reason = reason;
       if (gate.downgraded) result.detail = gate.why;
+      if (perf) {
+        perf.outcome = 'ok';
+        perf.verdict = gate.verdict;
+        perf.gateDowngraded = gate.downgraded;
+      }
       return result;
     } catch (err) {
+      if (perf) perf.outcome = failedOutcome(err);
       this.#degraded = true;
       return { verdict: 'unknown', degraded: true, detail: `粗筛异常：${errText(err)}` };
+    } finally {
+      timing?.end();
     }
   }
 }
 
-function buildUserContent(text: string, context: string[]): string {
-  const recent = context
+function buildUserContent(text: string, context: string[], perf?: PerfRow, contextLimit = 10, quote?: string): string {
+  const cleaned = context
     .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .slice(-10);
+    .filter((line) => line.length > 0);
+  const recent = contextLimit <= 0 ? [] : cleaned.slice(-Math.max(1, Math.floor(contextLimit)));
   const parts: string[] = [];
   if (recent.length > 0) {
     parts.push('【最近上下文（时间升序，仅供理解指代）】');
     for (const line of recent) parts.push(`- ${truncate(line, 300)}`);
     parts.push('');
   }
+  if (quote?.trim()) parts.push('【引用原文】', truncate(quote.trim(), 300), '');
   parts.push('【待筛选消息】');
   parts.push(truncate(text, 1000));
-  return parts.join('\n');
+  const content = parts.join('\n');
+  if (perf) {
+    perf.contextCount = recent.length;
+    perf.inputChars = content.length;
+  }
+  return content;
 }
 
 function truncate(text: string, max: number): string {

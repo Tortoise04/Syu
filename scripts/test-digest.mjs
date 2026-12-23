@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDigest, dueDay, reports } from '../src/guard/digest.ts';
+import { createDigest, digestSubscriptions, dueDay, reports } from '../src/guard/digest.ts';
+import { inboxSubmission } from '../src/inbox.ts';
+import { runSelfTest, RUNNING_VERSION } from '../src/guard/selftest.ts';
 import { sendDigestPart } from '../src/guard/action.ts';
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(),'syu-digest-test-'));
@@ -23,6 +25,23 @@ try {
   await fs.mkdir(dataDir);
   await write('violations',[row,row,{...row,messageId:102,impact:'groupRisk',severity:1}, {...row,groupId:22,nickname:'其他群'}, {...row,ts:'2099-01-01T01:00:00'}]);
   await write('sent',[sent,sent,{...sent,ok:false},{...sent,groupId:22},{...sent,kind:'digest'}]);
+  for (const raw of [undefined, '', '11,', '0', '11,invalid', '1e2']) assert.equal(digestSubscriptions(raw).size,0);
+  assert.deepEqual([...digestSubscriptions('11, 11，22')],[11,22]);
+  for (const msg of ['普通消息', '[CQ:file,name=report.docx]', [{type:'file',data:{name:'#收录.docx'}}],
+    [{type:'image',data:{}}], [{type:'text',data:{text:'下载完成'}}], [{type:'forward',data:{}}]]) {
+    assert.equal(inboxSubmission(msg),null);
+  }
+  assert.deepEqual(inboxSubmission(' #收录 样本'),{});
+  assert.deepEqual(inboxSubmission([{type:'text',data:{text:'#收录'}},{type:'image',data:{}}]),{});
+  assert.equal(inboxSubmission('[CQ:forward,id=abc]').forwardId,'abc');
+  assert.equal(inboxSubmission([{type:'forward',data:{id:123}}]).forwardId,'123');
+  const ctx = {senderId:33, operators:[33], startedAt:now.getTime(), text:'#test version'};
+  const reply = await runSelfTest(ctx);
+  assert.match(RUNNING_VERSION,/^v\d{4}\.\d+\.\d+\.\d+ · [0-9a-f]{12}$/);
+  assert.ok(reply.includes(RUNNING_VERSION) && reply.includes('PID '+process.pid));
+  assert.equal(await runSelfTest({...ctx,text:'#test 版本'}),reply);
+  assert.equal(await runSelfTest({...ctx,senderId:12}),null);
+  console.log('PASS 私聊收件过滤、版本权限及运行指纹：'+RUNNING_VERSION);
   const batch=await reports(dataDir,day,[11,22,44]);
   const r=batch.get(11);
   assert.equal(r.counts.records,3); assert.equal(r.rows.length,2);
@@ -34,6 +53,18 @@ try {
   await createDigest({...opts,allowed:()=>false})(now);
   await createDigest({...opts,dir:process.cwd()})(now);
   assert.deepEqual(calls,[]);
+  const emptyCalls=[];
+  let renders=0;
+  const subscribed=digestSubscriptions('44,88');
+  const emptyOpts={...opts,groups:()=>[...subscribed],allowed:g=>[11,22,44].includes(g),
+    render:async()=>{renders++;},send:async(o,part,text)=>{emptyCalls.push({o,part,text});}};
+  await createDigest(emptyOpts)(now);
+  await createDigest(emptyOpts)(now);
+  assert.equal(renders,0); assert.equal(emptyCalls.length,1);
+  assert.equal(emptyCalls[0].part,'text'); assert.equal(emptyCalls[0].o,33);
+  assert.match(emptyCalls[0].text,/群 44.*\n.*无任何判定记录/);
+  assert.doesNotMatch(emptyCalls[0].text,/附件|明细生成失败/);
+  console.log('PASS 订阅交集、零记录仅发一次文字、不调用渲染');
   const tick=createDigest(opts);
   await Promise.all([tick(now),tick(now)]);
   await createDigest(opts)(now);

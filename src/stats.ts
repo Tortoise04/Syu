@@ -43,12 +43,29 @@ export const ORIGIN_LABELS: Record<string, string> = {
   other: '其他',
 };
 
-export const RULE_ORDER: string[] = ['REDLINE', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'OTHER'];
+// 老行没有版本标签，按 V1 解释；V2 仅提供读侧兼容，不启用新判定。
+export const V2_TITLES: Record<string,string> = {
+  R1:'人身攻击与开盒', R2:'对立与时政评议', R4:'违规传播与严重猎奇', R5:'超限色情与现实骚扰',
+  R6:'过度质询隐私', R7:'圈子宣传', R8:'角色拉踩', REDLINE:'安全红线', OTHER:'其他',
+};
+export function ruleVersion(r: StatsRow): 'v1' | 'v2' | 'unknown' {
+  if (r.rulesVersion == null || r.rulesVersion === 'v1') return 'v1';
+  return r.rulesVersion === 'v2' ? 'v2' : 'unknown';
+}
+function ruleKey(r: StatsRow): string {
+  const v = ruleVersion(r), rule = String(r.rule);
+  if (v === 'v1') return Object.hasOwn(RULE_LABELS, rule) && !rule.includes(':') ? rule : 'OTHER';
+  return v === 'v2' ? 'v2:' + (Object.hasOwn(V2_TITLES, rule) ? rule : 'OTHER') : 'unknown:OTHER';
+}
+export const RULE_ORDER: string[] = ['REDLINE', 'R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'OTHER',
+  ...Object.keys(V2_TITLES).map(r => `v2:${r}`), 'unknown:OTHER'];
 export const RULE_LABELS: Record<string, string> = {
   REDLINE: '红线',
   R3: '第3条', R4: '第4条', R5: '第5条', R6: '第6条', R7: '第7条',
   R8: '第8条', R9: '第9条', R10: '第10条', R11: '第11条',
   OTHER: '通用条款',
+  ...Object.fromEntries(Object.entries(V2_TITLES).map(([k,v]) => [`v2:${k}`, `V2 ${v}`])),
+  'unknown:OTHER':'版本未知',
 };
 export const IMPACT_LABELS: Record<string, string> = { atmosphere: '氛围', harm: '伤人', groupRisk: '炸群' };
 export const CHANNEL_LABELS: Record<string, string> = {
@@ -239,8 +256,7 @@ export function addCounts(c: PeriodCounts, rec: StatsRow, cls: RecordClass): voi
     c.judged[sev] += 1;
     bump(c.byChannel, text(rec.channel) || 'other');
     if (sev >= 1) {
-      const rule = text(rec.rule);
-      bump(c.byRule, Object.prototype.hasOwnProperty.call(RULE_LABELS, rule) ? rule : 'OTHER');
+      bump(c.byRule, ruleKey(rec));
       const impact = text(rec.impact);
       if (impact !== '' && impact !== 'none') bump(c.byImpact, impact);
     }
@@ -263,7 +279,7 @@ function detailItem(rec: StatsRow): DetailItem {
     g: rec.groupId,
     n: rec.nickname,
     x: text(rec.text),
-    r: rec.rule,
+    r: ruleVersion(rec) === 'v1' ? rec.rule : ruleKey(rec),
     s: rec.severity,
     i: rec.impact,
     c: rec.confidence,

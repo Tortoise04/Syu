@@ -53,6 +53,7 @@ export type GuardConfig = {
   /** mock 开关：打开后把原始事件打出来，便于对着 mock 调 */
   mock: boolean;
   guard: {
+    rulesVersion?: 'v1' | 'v2';
     keywords: KeywordTable;
     thresholds: { redline: number; normal: number; remind: number };
     budget: { daily: number; perGroup: number; groupDaily: Record<string, number> };
@@ -171,6 +172,7 @@ const CONFIG_FILE_DEFAULT = 'config.json';
 const KEYWORD_RULE_IDS: KeywordRuleId[] = ['R3', 'R4', 'R5', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11'];
 const TOP_KEYS = ['guard', 'screen', 'judge', 'actions', 'dataDir', 'console', 'notify', 'collect', 'inbox', 'ocr', 'forward'];
 const GUARD_KEYS = [
+  'rulesVersion',
   'keywords',
   'thresholds',
   'budget',
@@ -842,9 +844,13 @@ function parseGuardSection(file: Record<string, unknown> | null, problems: strin
     return defaultGuard();
   }
   const obj = src;
+  if (obj.rulesVersion !== undefined && obj.rulesVersion !== 'v1' && obj.rulesVersion !== 'v2') {
+    problems.push('guard.rulesVersion 只允许 v1 / v2');
+  }
   const extra = Object.keys(obj).filter((k) => !GUARD_KEYS.includes(k));
   if (extra.length > 0) problems.push('config.json 的 guard 有未知键：' + extra.join(', ') + '（只认 ' + GUARD_KEYS.join(' / ') + '）');
   return {
+    rulesVersion: obj.rulesVersion === 'v2' ? 'v2' : 'v1',
     keywords: parseKeywordTable(obj.keywords, problems),
     thresholds: parseThresholds(obj.thresholds, problems),
     budget: parseBudget(obj.budget, problems),
@@ -1367,7 +1373,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GuardConfig {
 
   // 举报受理后学到的词（data/learned-keywords.json）：只并入 hints（低精度、只强制本地粗筛），
   // 不直通云、不改 config.json；删掉那个文件就等于忘掉（2026-11-02 用户拍板）。
-  mergeLearnedKeywords(guard.keywords, dataDir);
+  if (guard.rulesVersion !== 'v2') mergeLearnedKeywords(guard.keywords, dataDir);
 
   if (problems.length > 0) {
     throw new Error('配置有问题，启动中止：\n  - ' + problems.join('\n  - '));

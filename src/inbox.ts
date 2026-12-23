@@ -11,6 +11,18 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { localIso } from './guard/sent.ts';
 import { log } from './log.ts';
+import { extractMessage } from './guard/rules.ts';
+import type { MessageSegment } from './onebot/types.ts';
+
+/** 入口先验主人身份。只认明确投稿或真实转发段，不从文件名、卡片或 raw_message 猜。 */
+export function inboxSubmission(message: string | MessageSegment[]): { forwardId?: string } | null {
+  const prefix = typeof message === 'string' ? message : message[0]?.type === 'text' ? message[0].data.text ?? '' : '';
+  const explicit = prefix.trimStart().startsWith('#收录');
+  if (!explicit && Array.isArray(message) && !message.some(seg => seg.type === 'forward')) return null;
+  const forwardId = extractMessage(message).forwardIds.find(id => id.trim().length > 0);
+  if (forwardId) return { forwardId };
+  return explicit ? {} : null;
+}
 
 /** 一行私聊原文；字段口径改动要先改方案文档 */
 export interface InboxRecord {
@@ -77,7 +89,7 @@ export class PrivateInbox {
     return this.#dir;
   }
 
-  /** 今天会写进哪个文件（回执里给主人看路径） */
+  /** 今日收件文件，只供内部使用 */
   todayFile(): string {
     return path.join(this.#dir, `${dayOf(this.#now())}.jsonl`);
   }

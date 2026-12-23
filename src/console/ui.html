@@ -231,6 +231,7 @@
   .sevstrip.sev2 { background:var(--sev2); }
   .sevstrip.sev3 { background:var(--sev3); }
   .verdict .vtext { color:var(--dim); }
+  .verdict .vtext.vflag-warn { color:var(--warn); font-weight:600; }
   .verdict .vreason { display:block; margin-top:4px; color:var(--fg); white-space:pre-wrap; word-break:break-word; }
   .verdict .vlabel { color:var(--dim); margin-right:6px; }
   .chat-detail { margin-top:var(--sp-2); width:100%; }
@@ -534,6 +535,43 @@
   const RULE_TEXT = { REDLINE: '红线', R3: '猎奇/敏感', R4: '攻击/广告', R5: '无意义论战', R6: '营销号', R7: '露点图', R8: '盘问家产', R9: 'bhhs', R10: '见证', R11: 'esu', OTHER: '其他' };
   const CHANNEL_TEXT = { keyword: '关键词', link: '链接', screen: '本地粗筛', report: '举报', sample: '抽检' };
   const KIND_TEXT = { warn: '@警告', remind: '@提醒', escalate: '私聊升级', mute: '禁言', notify: '通知', selftest: '自检' };
+
+  /* v2-record-display:start — 事件记录按 rulesVersion 分版解释；scripts/test-v2-console.mjs 截取这段离线校验 */
+  // 与 src/stats.ts 的 V2_TITLES 名称一致；暂停/未知 V2 条款归「其他」，绝不回落到 V1 的 RULE_TEXT。
+  const V2_RULE_TEXT = { R1: '人身攻击与开盒', R2: '对立与时政评议', R4: '违规传播与严重猎奇', R5: '超限色情与现实骚扰', R6: '过度质询隐私', R7: '圈子宣传', R8: '角色拉踩', REDLINE: '安全红线', OTHER: '其他' };
+
+  function ruleVersionOf(it) {
+    const v = it && it.rulesVersion;
+    if (v === undefined || v === null || v === 'v1') return 'v1';
+    return v === 'v2' ? 'v2' : 'unknown';
+  }
+
+  function ruleNameOf(rule, version) {
+    if (version === 'unknown') return '版本未知';
+    if (version === 'v2') {
+      return Object.prototype.hasOwnProperty.call(V2_RULE_TEXT, rule) ? V2_RULE_TEXT[rule] : V2_RULE_TEXT.OTHER;
+    }
+    return RULE_TEXT[rule] || rule || '—';
+  }
+
+  // 气泡摘要：V1 输出与旧版逐字一致；V2 用 V2 名称；未知版本既不借 V1 也不借 V2，只显示「版本未知」。
+  function ruleBarTextOf(it) {
+    const version = ruleVersionOf(it);
+    if (version === 'v1') return (RULE_TEXT[it.rule] || it.rule || '—') + (it.hintRule ? '（' + it.hintRule + '）' : '');
+    const name = version === 'v2' ? 'V2 ' + ruleNameOf(it.rule, 'v2') : '版本未知';
+    if (!it.hintRule) return name;
+    return name + (version === 'v2'
+      ? '（粗筛猜：V2 ' + ruleNameOf(it.hintRule, 'v2') + '）'
+      : '（粗筛猜：版本未知 ' + it.hintRule + '）');
+  }
+
+  function ruleDetailTextOf(it) {
+    const version = ruleVersionOf(it);
+    if (version === 'v1') return (RULE_TEXT[it.rule] || it.rule) + '（' + it.rule + '）';
+    const name = ruleNameOf(it.rule, version) + '（' + it.rule + '）';
+    return version === 'v2' ? 'V2 ' + name : name;
+  }
+  /* v2-record-display:end */
 
   /* ---------- 通用：toast / 确认层 / 请求 ---------- */
   function toast(text, kind) {
@@ -874,13 +912,28 @@
     const strip = document.createElement('span');
     strip.className = 'sevstrip sev' + (Number(it.severity) || 0);
     row.appendChild(strip);
-    const ruleText = (RULE_TEXT[it.rule] || it.rule || '—') + (it.hintRule ? '（' + it.hintRule + '）' : '');
+    const ruleText = ruleBarTextOf(it);
     ['S' + it.severity, ruleText, CHANNEL_TEXT[it.channel] || it.channel || '—', '送云：' + (it.cloud ? '是' : '否')].forEach((t) => {
       const s = document.createElement('span');
       s.className = 'vtext';
       s.textContent = t;
       row.appendChild(s);
     });
+    if (it.manualReview === true) {
+      const s = document.createElement('span');
+      s.className = 'vtext vflag-warn';
+      s.textContent = '待核';
+      s.title = '待人工复核，不等同已确认正常';
+      row.appendChild(s);
+    }
+    const gapCount = Number(it.coverageGapCount) || 0;
+    if (gapCount > 0) {
+      const s = document.createElement('span');
+      s.className = 'vtext';
+      s.textContent = '覆盖缺口 ' + gapCount + ' 条';
+      s.title = '覆盖不完整，不能据此认定安全';
+      row.appendChild(s);
+    }
     v.appendChild(row);
     const reason = document.createElement('div');
     reason.className = 'vreason';
@@ -1009,9 +1062,17 @@
     mrow.className = 'btnrow';
     const parts = [];
     parts.push('通道：' + (CHANNEL_TEXT[it.channel] || it.channel || '—'));
-    parts.push('条款：' + (RULE_TEXT[it.rule] || it.rule) + '（' + it.rule + '）');
+    parts.push('条款：' + ruleDetailTextOf(it));
+    if (it.hintRule) {
+      const version = ruleVersionOf(it);
+      if (version === 'v2') parts.push('粗筛猜测：V2 ' + ruleNameOf(it.hintRule, 'v2') + '（' + it.hintRule + '）');
+      else if (version === 'unknown') parts.push('粗筛猜测：版本未知（' + it.hintRule + '）');
+    }
     parts.push('严重度：' + (SEVERITY_TEXT[it.severity] || it.severity));
     parts.push('动作：' + (ACTION_TEXT[it.action] || it.action));
+    if (it.manualReview === true) parts.push('待核：是（待人工复核，不等同已确认正常）');
+    const gapCount = Number(it.coverageGapCount) || 0;
+    if (gapCount > 0) parts.push('覆盖缺口：' + gapCount + ' 条（覆盖不完整，不能据此认定安全）');
     parts.forEach((t) => {
       const span = document.createElement('span');
       span.className = 'hint'; span.textContent = t;

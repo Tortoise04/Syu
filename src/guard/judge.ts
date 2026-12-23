@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Impact, JudgeInput, JudgeResult, RuleId, Severity } from './types.ts';
 import { loadCaseIndex, searchCases, formatCasesBlock, type CaseIndex } from './cases.ts';
 
@@ -35,6 +36,7 @@ type ImagePart = { type: 'image_url'; image_url: { url: string } };
 type ContentPart = TextPart | ImagePart;
 
 export type JudgeOptions = {
+  parseJudge?: (raw: string) => JudgeResult;
   baseUrl: string;
   apiKey?: string;
   model: string;
@@ -42,6 +44,8 @@ export type JudgeOptions = {
   timeoutMs: number;
   /** 相似判例索引目录（<dataDir>/case-index）。不给 = 不做检索，行为与改造前完全一致 */
   caseIndexDir?: string;
+  /** M4.4 离线实验用：整套覆盖系统提示词；不传仍按 rulesText 拼 J1 */
+  systemPrompt?: string;
 };
 
 /**
@@ -195,7 +199,7 @@ function normalizeImageUrl(src: string): string {
   return `data:image/jpeg;base64,${value}`;
 }
 
-function buildSystemPrompt(rulesText: string): string {
+export function buildSystemPrompt(rulesText: string): string {
   const rules = rulesText.trim().length > 0 ? rulesText.trim() : '（群规原文缺失）';
   return [
     '你是 QQ 群管理助手，负责按下述群规判断一条被举报/被怀疑的群消息是否违规，并给出处置档位。',
@@ -301,7 +305,7 @@ function buildUserText(input: JudgeInput, caseIndex: CaseIndex | null): string {
     const mark = item.isTarget ? '【被举报】' : '';
     const images = item.images.length > 0 ? ` [附图 ${item.images.length} 张]` : '';
     parts.push(
-      `- ${mark}${item.nickname}(${item.userId}) ${item.time}: ${truncate(item.text, 500)}${images}`,
+      `- ${mark}${item.nickname}(${item.userId}) ${item.time}: ${truncate(item.text, item.isTarget && item.imageSources ? 4000 : 500)}${images}`,
     );
   }
 
@@ -311,6 +315,12 @@ function buildUserText(input: JudgeInput, caseIndex: CaseIndex | null): string {
     parts.push(`${input.target.nickname}(${input.target.userId}) ${input.target.time}: ${truncate(input.target.text, 1000)}`);
   }
 
+  if (input.target.quote) parts.push('【引用原文，不属于目标】', truncate(input.target.quote, 300));
+  if (input.target.imageSources) {
+    const sources = input.target.imageSources.slice(0, MAX_IMAGES);
+    parts.push('【已附图片按顺序对应的来源，禁止跨包组合】', ...sources);
+  }
+  if (input.target.coverageGaps?.length) parts.push('【未覆盖，不能据此认定安全】', input.target.coverageGaps.join('、'));
   const casesBlock = buildCasesBlock(input, caseIndex);
   if (casesBlock.length > 0) {
     parts.push('');
@@ -357,8 +367,10 @@ export class Judge {
   #apiKey: string | undefined;
   #model: string;
   #maxTokens: number;
-  #caseIndexDir: string | undefined;
+  #caseIndex: CaseIndex | null;
   #timeoutMs: number;
+  #systemPrompt: string | undefined;
+  #parseJudge: JudgeOptions['parseJudge'];
 
   constructor(opts: JudgeOptions) {
     const base = opts.baseUrl.trim().replace(/\/+$/, '');
@@ -369,7 +381,14 @@ export class Judge {
     this.#model = opts.model;
     this.#maxTokens = opts.maxTokens;
     this.#timeoutMs = opts.timeoutMs;
-    this.#caseIndexDir = opts.caseIndexDir;
+    this.#caseIndex = getCaseIndex(opts.caseIndexDir);
+    this.#systemPrompt = opts.systemPrompt;
+    this.#parseJudge = opts.parseJudge;
+  }
+
+  /** 对实际载入的同一份索引取摘要；不向记录层暴露原文。 */
+  caseFingerprint(): string {
+    return this.#caseIndex ? createHash('sha256').update(JSON.stringify(this.#caseIndex)).digest('hex').slice(0, 16) : 'none';
   }
 
   /** 发一次请求，返回原始响应；判 ok 与解析由调用方负责 */
@@ -402,8 +421,8 @@ export class Judge {
     }
 
     try {
-      const system = buildSystemPrompt(input.rulesText);
-      const userContent: string | ContentPart[] = buildUserContent(input, getCaseIndex(this.#caseIndexDir));
+      const system = this.#systemPrompt ?? buildSystemPrompt(input.rulesText);
+      const userContent: string | ContentPart[] = buildUserContent(input, this.#caseIndex);
 
       let res = await this.#post(system, userContent, this.#maxTokens, this.#timeoutMs);
       if (!res.ok) {
@@ -435,6 +454,10 @@ export class Judge {
       }
 
       const content = reply.content;
+      if (this.#parseJudge) {
+        if (reply.finishReason === 'length') return degradedResult('终审输出不完整');
+        return this.#parseJudge(content);
+      }
       const parsed = parseJudgeOutput(content);
       const rawTail = content.length > RAW_TAIL_MAX ? content.slice(-RAW_TAIL_MAX) : content;
       if (parsed === null) {
@@ -460,7 +483,7 @@ export class Judge {
 
 /** 一次响应的正文状态；truncated = 思考 token 占满且没留下正文 */
 type Reply =
-  | { kind: 'ok'; content: string }
+  | { kind: 'ok'; content: string; finishReason: string }
   | { kind: 'truncated'; finishReason: string }
   | { kind: 'empty'; finishReason: string };
 
@@ -474,7 +497,7 @@ async function readReply(res: Response): Promise<Reply> {
   const finishReason = typeof choice?.['finish_reason'] === 'string' ? choice['finish_reason'] : '';
   if (finishReason === 'length' && content.trim().length === 0) return { kind: 'truncated', finishReason };
   if (content.trim().length === 0) return { kind: 'empty', finishReason };
-  return { kind: 'ok', content };
+  return { kind: 'ok', content, finishReason };
 }
 
 /** 纯文本走 string；有图才拼数组（空数组会被 OpenAI 兼容端点判 400） */

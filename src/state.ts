@@ -150,13 +150,24 @@ export class StateStore {
   }
 
   /** 总预算与单群预算任一已满就 false，且两边都不加；成功则各 +1 */
-  takeBudget(groupId: number): boolean {
+  takeBudget(groupId: number, lane?: 'core' | 'ordinary'): boolean {
     if (this.rolloverIfNeeded()) this.scheduleSave();
     const key = String(groupId);
     const used = this.data.budget.perGroup[key] ?? 0;
     const cap = this.groupDaily[key] ?? this.budgetPerGroup;
     if (this.data.budget.total >= this.budgetDaily) return false;
     if (used >= cap) return false;
+    // V2 在既有总/单群上限内预留 1/15，给直通与红线。按普通已用数限流，
+    // 不把先到的直通重复扣进普通额度；使用同一日持久计数，进程重启不重置。
+    if (lane === 'ordinary') {
+      const ordinary = (limit: number) => limit - Math.floor(limit / 15);
+      const perGroup = `v2:ordinary:${key}`;
+      const counts = this.data.counters;
+      if ((counts[perGroup] ?? 0) >= ordinary(cap) ||
+          (counts['v2:ordinary'] ?? 0) >= ordinary(this.budgetDaily)) return false;
+      counts[perGroup] = (counts[perGroup] ?? 0) + 1;
+      counts['v2:ordinary'] = (counts['v2:ordinary'] ?? 0) + 1;
+    }
     this.data.budget.total += 1;
     this.data.budget.perGroup[key] = used + 1;
     this.scheduleSave();

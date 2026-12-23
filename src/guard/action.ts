@@ -5,6 +5,7 @@ import type { PolicyConfig } from './level.ts';
 import type { Decision, RuleId } from './types.ts';
 import { appendSent, localIso } from './sent.ts';
 import { IMPACT_TITLES, impactOf, shouldNotify } from './level.ts';
+import { V2_TITLES } from '../stats.ts';
 
 /**
  * M2b 动作链路：群内/私聊消息的唯一出口。
@@ -121,8 +122,12 @@ export interface ActionReport {
   fallback: boolean;
 }
 
-/** 条款短名：config 里只有条款号与群规原文，群内文案要用「哪类规定」又不能引用原文 */
-export const RULE_TITLES: Record<RuleId, string> = {
+/**
+ * V1 条款短名：config 里只有条款号与群规原文，群内文案要用「哪类规定」又不能引用原文。
+ * 只保留 V1 口径（不含 V1 本不存在的 R1/R2）；读 V2 记录/判定必须走 ruleTitle(rule, 'v2') 或 ruleLabel(rule, 'v2')，
+ * 不能拿这张表按同号解释 V2，否则 R4..R8 会串成旧含义。
+ */
+export const RULE_TITLES: Record<string, string> = {
   REDLINE: '红线违禁内容',
   R3: '敏感话题',
   R4: '人身攻击／引战／广告',
@@ -135,6 +140,32 @@ export const RULE_TITLES: Record<RuleId, string> = {
   R11: 'esu 相关内容',
   OTHER: '群规',
 };
+
+/** 规则口径：老流水缺 rulesVersion 一律按 v1；unknown 仅是运行时兜底，绝不借用任一版条款名。 */
+export type RuleVersion = 'v1' | 'v2' | 'unknown';
+
+function normalizeVersion(version: unknown): RuleVersion {
+  if (version === 'v2') return 'v2';
+  if (version === undefined || version === null || version === 'v1') return 'v1';
+  return 'unknown';
+}
+
+function decisionVersion(decision: Decision): RuleVersion {
+  return normalizeVersion(decision.rulesVersion);
+}
+
+/**
+ * 条款短名（不含「群规第N条」外壳）。缺省按 v1，V1 输出与旧版逐字一致。
+ * V2 与看板/日报共用 stats.V2_TITLES；V2 暂停的 R3/R9/R10/R11（以及未知条号）不继承 V1 名称，归「其他」。
+ */
+export function ruleTitle(rule: RuleId, version: RuleVersion = 'v1'): string {
+  const v = normalizeVersion(version);
+  if (v === 'v2') {
+    return Object.hasOwn(V2_TITLES, rule) ? V2_TITLES[rule]! : V2_TITLES.OTHER!;
+  }
+  if (v === 'unknown') return '版本未知';
+  return Object.hasOwn(RULE_TITLES, rule) ? RULE_TITLES[rule]! : RULE_TITLES.OTHER!;
+}
 
 /** 3 级群内警示：不 @ 当事人，也不声称「已通知成功」（私聊可能失败，兜底那条会说实话） */
 const PUBLIC_ALERT_TAIL = '，已记录；请当事人立刻停止，大家也请遵守群规。';
@@ -171,28 +202,33 @@ function clockOf(deps: ActionDeps): Date {
   return d instanceof Date ? d : new Date();
 }
 
-function ruleTitle(rule: RuleId): string {
-  return RULE_TITLES[rule] ?? RULE_TITLES.OTHER;
-}
-
 /**
  * 群规条款标签（2026-11-01 用户要求「通告别固定一句话，写清违反了什么」）：
  * 群内文案点明违反哪一条，但只用群规条号，不暴露内部代号 R4 这种。
+ * version 缺省 v1（原有输出逐字不变）；v2 按 V2 口径取条名，暂停/未知条款只称通用条款。
  */
-export function ruleLabel(rule: RuleId): string {
+export function ruleLabel(rule: RuleId, version: RuleVersion = 'v1'): string {
+  const v = normalizeVersion(version);
   if (rule === 'REDLINE') return '红线条款（违禁内容）';
-  if (rule === 'OTHER') return '群规通用条款';
-  return `群规第${rule.slice(1)}条「${ruleTitle(rule)}」`;
+  if (rule === 'OTHER' || v === 'unknown') return '群规通用条款';
+  if (v === 'v2') {
+    // V2 只认公告里仍执行的条号；暂停条不得按同号读成 V1 含义。
+    if (!Object.hasOwn(V2_TITLES, rule)) return '群规通用条款';
+    return `群规第${rule.slice(1)}条「${ruleTitle(rule, 'v2')}」`;
+  }
+  // V1 没有 R1/R2，不能借 V2 的同号短名。
+  if (!Object.hasOwn(RULE_TITLES, rule)) return '群规通用条款';
+  return `群规第${rule.slice(1)}条「${ruleTitle(rule, 'v1')}」`;
 }
 
 /** 1 级群内提醒：点条款，不引原文 */
-function remindText(rule: RuleId): string {
-  return `注意${ruleLabel(rule)}：这类内容别在群里发，谢谢配合。`;
+function remindText(rule: RuleId, version: RuleVersion): string {
+  return `注意${ruleLabel(rule, version)}：这类内容别在群里发，谢谢配合。`;
 }
 
 /** 3 级群内公共警示：不 @ 当事人，但要点明违反哪条 */
-function publicAlertText(rule: RuleId): string {
-  return `本群有消息违反${ruleLabel(rule)}${PUBLIC_ALERT_TAIL}`;
+function publicAlertText(rule: RuleId, version: RuleVersion): string {
+  return `本群有消息违反${ruleLabel(rule, version)}${PUBLIC_ALERT_TAIL}`;
 }
 
 function textSeg(text: string): MessageSegment {
@@ -276,8 +312,8 @@ function recipientListOf(
   return ownerListOf(src, recips);
 }
 
-function warnText(rule: RuleId): string {
-  return `明确警告：你这条消息违反${ruleLabel(rule)}，请立刻停止，再犯将升级处理。`;
+function warnText(rule: RuleId, version: RuleVersion): string {
+  return `明确警告：你这条消息违反${ruleLabel(rule, version)}，请立刻停止，再犯将升级处理。`;
 }
 
 /**
@@ -287,6 +323,7 @@ function warnText(rule: RuleId): string {
 function ownerEvidenceText(decision: Decision, target: ActionTarget, groupId: number, now?: Date): string {
   const quote = target.text.trim() === '' ? '（本条没有文本，可能是图片/表情）' : target.text;
   const at = now === undefined ? new Date() : now;
+  const version = decisionVersion(decision);
   return [
     OWNER_EVIDENCE_TITLE,
     `时间：${localStamp(at)}`,
@@ -294,7 +331,7 @@ function ownerEvidenceText(decision: Decision, target: ActionTarget, groupId: nu
     `用户：${target.nickname}（${target.userId}）`,
     `消息ID：${target.messageId}`,
     `原话：${quote}`,
-    `条款：${decision.rule}｜${ruleTitle(decision.rule)}`,
+    `条款：${decision.rule}｜${ruleTitle(decision.rule, version)}`,
     `置信度：${decision.confidence.toFixed(2)}`,
     `理由：${decision.reason}`,
     ...(decision.action === 'notify' ? ['状态：本条未在群里提醒（只私聊收件人）'] : []),
@@ -308,6 +345,7 @@ function actionFor(
   groupId: number,
   opts: BuildOptions,
 ): ActionSend[] {
+  const version = decisionVersion(decision);
   // 本轮禁止禁言：mute 恒不产出，3 级只走 escalate
   if (decision.action === 'mute') {
     log.warn(`[action] 群${groupId} 消息${target.messageId} 收到 mute 档，本轮不实现禁言，按不出手处理`);
@@ -317,12 +355,12 @@ function actionFor(
   // 色情静默（2026-11-02）：群里一个字不发，私聊由 notifyOwners 负责
   if (decision.action === 'notify') return [];
 
-  if (decision.action === 'remind') return [groupAtSend(groupId, target.userId, remindText(decision.rule))];
+  if (decision.action === 'remind') return [groupAtSend(groupId, target.userId, remindText(decision.rule, version))];
 
-  if (decision.action === 'warn') return [groupAtSend(groupId, target.userId, warnText(decision.rule))];
+  if (decision.action === 'warn') return [groupAtSend(groupId, target.userId, warnText(decision.rule, version))];
 
   if (decision.action === 'escalate') {
-    const alert = publicAlertText(decision.rule);
+    const alert = publicAlertText(decision.rule, version);
     const plan: ActionSend[] = [groupSend(groupId, [textSeg(alert)], alert)];
     const owners = ownerListOf(opts);
     if (owners.length > 0 && shouldNotify(decision, opts.policy)) {
@@ -602,7 +640,10 @@ export async function notifyOwners(
 
   const now = clockOf(deps);
   const text = `${NOTIFY_TITLE}${opts.why}\n${ownerEvidenceText(opts.decision, opts.target, opts.groupId, now)}`;
-  if (deps.actions.dryRun && opts.live !== true) {
+  const blocked = opts.decision.rulesVersion === 'v2'
+    ? deps.actions.dryRun || opts.live !== true
+    : deps.actions.dryRun && opts.live !== true;
+  if (blocked) {
     for (const to of owners) {
       log.info(
         `[action][dryRun] 将私聊通知 ${to}（${opts.why}）：群${opts.groupId} 消息${opts.target.messageId}`,

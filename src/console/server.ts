@@ -35,7 +35,7 @@ setLogLevel('info');
 const cfg = loadConsoleConfig();
 if (!cfg.enabled) {
   log.info('console.enabled = false：控制台不启动');
-  process.exit(0);
+  if (import.meta.main) process.exit(0);
 }
 
 // 3002 是本机器人的 NapCat；3001 是服务器上 Dyu 的 NapCat，只探 3002
@@ -144,7 +144,7 @@ async function buildState(): Promise<Record<string, unknown>> {
 }
 
 /** sent.jsonl 一行：守卫实际发出去的每条消息（群里 @ 一次、私聊一次就各算一条） */
-interface SentItem {
+export interface SentItem {
   to: number;
   scope: string;
   text: string;
@@ -152,7 +152,7 @@ interface SentItem {
 }
 
 /** 控制台「消息」视图的一行：判定记录 + 它实际发出去的内容；sent.jsonl 单独成行时 mine=true */
-interface MessageItem {
+export interface MessageItem {
   ts: string;
   groupId: number;
   userId: number | null;
@@ -162,6 +162,12 @@ interface MessageItem {
   rule: string | null;
   /** 粗筛当时猜的条款（只在没进终审的记录里写），见 src/guard/types.ts:147 */
   hintRule: string | null;
+  /** 判定口径：旧记录缺 rulesVersion 按 v1，其他未知值归 unknown，绝不按 V1 名称解释 */
+  rulesVersion?: 'v1' | 'v2' | 'unknown';
+  /** V2 待人工复核标记（旧记录缺省 false；不等同已确认正常） */
+  manualReview?: boolean;
+  /** V2 覆盖缺口条数（只回条数，不把缺口原文带出接口） */
+  coverageGapCount?: number;
   severity: number;
   confidence: number | null;
   /** 终审理由全文（行展开时显示） */
@@ -285,8 +291,22 @@ function sentByMessageMap(): Map<number, SentItem[]> {
   return sentByMessage;
 }
 
+/** 控制台读侧版本口径：老记录缺 rulesVersion 按 v1；只有字面 v2 才按 V2 解释，其他都归 unknown。 */
+export function consoleRuleVersion(value: unknown): 'v1' | 'v2' | 'unknown' {
+  if (value === undefined || value === null || value === 'v1') return 'v1';
+  return value === 'v2' ? 'v2' : 'unknown';
+}
+
+/** coverageGaps 只回条数：只数非空字符串；缺口原文、其他字段一律不出 API。 */
+export function countCoverageGaps(value: unknown): number {
+  if (!Array.isArray(value)) return 0;
+  let count = 0;
+  for (const gap of value) if (typeof gap === 'string' && gap.trim() !== '') count += 1;
+  return count;
+}
+
 /** violations.jsonl 一行 → 消息项 */
-function violationToItem(rec: Record<string, unknown>, sentByMessage: Map<number, SentItem[]>): MessageItem {
+export function violationToItem(rec: Record<string, unknown>, sentByMessage: Map<number, SentItem[]>): MessageItem {
   const messageId = num(rec.messageId, 0);
   const keywordsRaw = rec.keywords;
   return {
@@ -298,6 +318,9 @@ function violationToItem(rec: Record<string, unknown>, sentByMessage: Map<number
     text: str(rec.text, ''),
     rule: str(rec.rule, 'OTHER'),
     hintRule: typeof rec.hintRule === 'string' ? rec.hintRule : null,
+    rulesVersion: consoleRuleVersion(rec.rulesVersion),
+    manualReview: rec.manualReview === true,
+    coverageGapCount: countCoverageGaps(rec.coverageGaps),
     severity: num(rec.severity, 0),
     confidence: num(rec.confidence, 0),
     reason: str(rec.reason, ''),
@@ -1088,22 +1111,25 @@ server.on('error', (err: NodeJS.ErrnoException) => {
   process.exit(1);
 });
 
-server.listen(cfg.port, cfg.host, () => {
-  log.ok('控制台已启动：http://' + cfg.host + ':' + cfg.port + '/');
-  log.info('NapCat 目录：' + cfg.napcatDir);
-  log.info('探活地址：' + wsUrl + '；dryRun=' + String(dryRun));
-  startQrArchive({ src: join(cfg.napcatDir, 'cache', 'qrcode.png'), destDir: join(repoRoot, 'qr') });
-  // 掉线看门狗（2026-11-02）：NapCat 自己救不回登录态，这里每 30 秒探活、离线就整进程重启 + 快速登录
-  watchdog = startWatchdog({
-    cfg,
-    wsUrl,
-    token,
-    // 告警走 Dyu 的 OneBot（本机 3001，无鉴权）；连不上只写日志，不影响重启
-    alertWsUrl: (process.env.DYU_ONEBOT_WS_URL ?? 'ws://127.0.0.1:3001').trim(),
-    alertTargets,
-    consoleDir: join(repoRoot, 'data', 'console'),
+// import.meta.main：node 直接运行时与旧行为一致；测试可以安全 import 本模块里的纯函数而不监听端口。
+if (import.meta.main) {
+  server.listen(cfg.port, cfg.host, () => {
+    log.ok('控制台已启动：http://' + cfg.host + ':' + cfg.port + '/');
+    log.info('NapCat 目录：' + cfg.napcatDir);
+    log.info('探活地址：' + wsUrl + '；dryRun=' + String(dryRun));
+    startQrArchive({ src: join(cfg.napcatDir, 'cache', 'qrcode.png'), destDir: join(repoRoot, 'qr') });
+    // 掉线看门狗（2026-11-02）：NapCat 自己救不回登录态，这里每 30 秒探活、离线就整进程重启 + 快速登录
+    watchdog = startWatchdog({
+      cfg,
+      wsUrl,
+      token,
+      // 告警走 Dyu 的 OneBot（本机 3001，无鉴权）；连不上只写日志，不影响重启
+      alertWsUrl: (process.env.DYU_ONEBOT_WS_URL ?? 'ws://127.0.0.1:3001').trim(),
+      alertTargets,
+      consoleDir: join(repoRoot, 'data', 'console'),
+    });
   });
-});
+}
 
 function shutdown(signal: string): void {
   log.info('收到 ' + signal + '，控制台退出（NapCat 与守卫进程不受影响）');
@@ -1111,5 +1137,7 @@ function shutdown(signal: string): void {
   setTimeout(() => process.exit(0), 2000).unref();
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+if (import.meta.main) {
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}

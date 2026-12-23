@@ -4,8 +4,10 @@
  * 这里只有类型，没有运行时代码。
  */
 
-/** 判定条款：红线 + 群规第 3..11 条。judge 吐出的 rule 必须落成这些值之一，否则归 OTHER */
+/** 两个版本的存储并集；运行时必须用对应版本的白名单解析。 */
 export type RuleId =
+  | 'R1'
+  | 'R2'
   | 'REDLINE'
   | 'R3'
   | 'R4'
@@ -65,6 +67,10 @@ export interface ScreenResult {
 
 /** 一条消息的上下文快照；判定只读快照，不回读环形缓冲 */
 export interface ContextItem {
+  coverageGaps?: string[];
+  /** 与 images 逐项对应，避免跨包拼接。 */
+  imageSources?: string[];
+  quote?: string;
   messageId: number;
   userId: number;
   nickname: string;
@@ -106,6 +112,7 @@ export interface JudgeInput {
 }
 
 export interface JudgeResult {
+  manualReview?: boolean;
   severity: Severity;
   /** 0..1 */
   confidence: number;
@@ -134,6 +141,7 @@ export interface JudgeResult {
 export type ActionTaken = 'none' | 'remind' | 'warn' | 'escalate' | 'mute' | 'notify';
 
 export interface Decision {
+  rulesVersion?: 'v1' | 'v2';
   channel: Channel;
   rule: RuleId;
   severity: Severity;
@@ -152,6 +160,11 @@ export interface Decision {
 
 /** violations.jsonl 一行一条，判 0 级的也写 */
 export interface ViolationRecord {
+  manualReview?: boolean;
+  coverageGaps?: string[];
+  /** 旧流水无版本按 v1 解读，不能把新快照补写给历史记录。 */
+  rulesVersion?: 'v1' | 'v2';
+  snapshotId?: string;
   /** 本地 ISO 时间 */
   ts: string;
   groupId: number;

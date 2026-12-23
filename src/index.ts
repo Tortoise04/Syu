@@ -5,24 +5,23 @@ import { log, setLogLevel } from './log.ts';
 import { OneBotClient } from './onebot/client.ts';
 import { StateStore } from './state.ts';
 import { RingBuffer } from './guard/rules.ts';
-import { Screener } from './guard/screen.ts';
-import { OcrRunner } from './guard/ocr.ts';
-import { Judge } from './guard/judge.ts';
-import { resolveCaseIndexDir } from './guard/cases.ts';
+import { prepareRuntime, stampRecord, fingerprint } from './guard/runtime.ts';
+import { observePipeline } from './guard/perf.ts';
+import { openObserver } from './guard/observer.ts';
 import { IMPACT_TITLES, impactOf, shouldNotify } from './guard/level.ts';
 import { handleMessage, handleReport, notifyPasses, thresholdFor } from './guard/pipeline.ts';
 import { appendViolation } from './guard/record.ts';
-import { createDigest } from './guard/digest.ts';
-import { sendDigestPart, executeAction, notifyOwners, replyToOperator, RULE_TITLES } from './guard/action.ts';
+import { createDigest, digestSubscriptions } from './guard/digest.ts';
+import { sendDigestPart, executeAction, notifyOwners, replyToOperator, ruleTitle } from './guard/action.ts';
 import type { ActionDeps } from './guard/action.ts';
-import { isSelfTestCommand, runSelfTest } from './guard/selftest.ts';
+import { isSelfTestCommand, runSelfTest, RUNNING_VERSION } from './guard/selftest.ts';
 import type { SelfTestContext } from './guard/selftest.ts';
 import { localIso } from './guard/sent.ts';
 import { Collector } from './collect.ts';
-import { PrivateInbox } from './inbox.ts';
+import { PrivateInbox, inboxSubmission } from './inbox.ts';
 import { recordLearned, LEARN_FILE } from './guard/learn.ts';
 import type { InboxRecord } from './inbox.ts';
-import type { PipeContext, PipeResult, PipelineDeps } from './guard/pipeline.ts';
+import type { PipeContext, PipeResult } from './guard/pipeline.ts';
 import type { MessageEvent, MessageSegment, OneBotEvent } from './onebot/types.ts';
 import type { ViolationRecord } from './guard/types.ts';
 
@@ -58,57 +57,8 @@ try {
   log.error('状态初始化失败（继续运行，预算与冷却不落盘）', err);
 }
 
-let screener = new Screener({
-  baseUrl: config.screen.baseUrl,
-  model: config.screen.model,
-  enabled: config.screen.enabled,
-  timeoutMs: config.screen.timeoutMs,
-  gatedTimeoutMs: config.screen.gatedTimeoutMs,
-});
-
-let ocrRunner = new OcrRunner({
-  timeoutMs: config.ocr.timeoutMs,
-  maxImages: config.ocr.maxImages,
-  minBytes: config.ocr.minBytes,
-  dailyCap: config.ocr.dailyCap,
-});
-
-let judge = new Judge({
-  baseUrl: config.judge.baseUrl,
-  apiKey: config.judge.apiKey,
-  model: config.judge.model,
-  maxTokens: config.judge.maxTokens,
-  timeoutMs: config.judge.timeoutMs,
-  caseIndexDir: resolveCaseIndexDir(config.dataDir),
-});
-
-const deps: PipelineDeps = {
-  store,
-  rules: { table: config.guard.keywords, linkWhitelist: config.guard.linkWhitelist },
-  screener,
-  judge,
-  rulesText: config.guard.rulesText,
-  thresholds: config.guard.thresholds,
-  // 接收人名单只在配置里；自己号由事件自带的 self_id 提供
-  ownerQqs: config.onebot.ownerQqs,
-  // 按群定向接收人（方案 §14.2）：绑定群 3 级只发绑定者；绑定者仅本群豁免
-  groupOwners: config.onebot.groupOwners,
-  // 不配 judge.sample 就是 undefined：抽样模块按缺省口径（suspicious 全送、clean 不抽）走
-  sample: config.judge.sample,
-  // 条款封顶（2026-11-01）：只压档位，不压送云
-  caps: config.guard.caps,
-  // 不检测名单（2026-11-02）：名单里的人说话不判定，但不是管理员
-  whitelist: config.guard.whitelist,
-  // 玩笑白名单（2026-11-02 夜间）：整条只剩这些短语时不判不记、不花预算
-  exemptPhrases: config.guard.exemptPhrases,
-  // 色情静默闸门（2026-11-02）：R7/REDLINE 未命中极端词表时只在私聊出声
-  silentSex: config.guard.silentSex,
-};
-
-// 图片 OCR（方案 §24）：关掉就是纯文本链路，行为与改动前一致
-if (config.ocr.enabled) {
-  deps.ocr = { maxTextLen: config.ocr.maxTextLen, run: (images) => ocrRunner.run(images) };
-}
+const observer = await openObserver(process.env.SYU_OBSERVE_DIR?.trim() || process.env.SYU_DIGEST_DIR?.trim(),
+  config.dataDir, msg => log.warn(`[observe] ${msg}`));
 
 /** 原始群消息落盘（方案 §3.3）：默认关；开了就每条都写，失败只打日志 */
 let collector = new Collector({ enabled: config.collect.enabled, dir: config.collect.dir });
@@ -155,15 +105,10 @@ const client = new OneBotClient({
   },
 });
 
-// 合并转发展开（方案 §25）：接到 OneBot 的 get_forward_msg；关掉就只留 [forward] 占位
-deps.forward = config.forward.enabled
-  ? {
-      fetch: (id) => client.getForwardMsg(id),
-      maxNodes: config.forward.maxNodes,
-      maxChars: config.forward.maxChars,
-      maxImages: config.forward.maxImages,
-    }
-  : undefined;
+const buildRuntime = (cfg: typeof config) => prepareRuntime(cfg, RUNNING_VERSION, store, id => client.getForwardMsg(id));
+let runtime = buildRuntime(config);
+await observer.register(runtime.snapshot);
+log.info(`[observe] ${runtime.snapshot.rulesVersion.toUpperCase()} 快照 ${runtime.snapshot.snapshotId} · ${observer.status()}`);
 
 /** 动作链路的依赖：发送出口、状态、开关、接收人名单、发送流水落位；index 不自己发消息 */
 const actionDeps: ActionDeps = {  client,
@@ -211,21 +156,30 @@ async function reloadConfig(reason: string): Promise<string> {
       return `配置有问题，没切换（继续用旧的）：\n${msg}`;
     }
 
+    if ((next.guard.rulesVersion ?? 'v1') !== runtime.snapshot.rulesVersion) {
+      return '拒绝热切群规版本：排空现有任务并重启后再切换。当前版本保持不变。';
+    }
     const needRestart: string[] = [];
     if (next.onebot.wsUrl !== config.onebot.wsUrl) needRestart.push('ONEBOT_WS_URL');
     if (next.onebot.token !== config.onebot.token) needRestart.push('ONEBOT_TOKEN');
     if (next.dataDir !== config.dataDir) needRestart.push('dataDir');
 
-    deps.rules.table = next.guard.keywords;
-    deps.rules.linkWhitelist = next.guard.linkWhitelist;
-    deps.thresholds = next.guard.thresholds;
-    deps.caps = next.guard.caps;
-    deps.rulesText = next.guard.rulesText;
-    deps.ownerQqs = next.onebot.ownerQqs;
-    deps.sample = next.judge.sample;
-    deps.groupOwners = next.onebot.groupOwners;
-    deps.whitelist = next.guard.whitelist;
-    deps.exemptPhrases = next.guard.exemptPhrases;
+    // StateStore 的额度、OneBot 和数据目录都在启动时绑定，不能把尚未生效的值记入快照。
+    if (fingerprint(next.guard.budget) !== fingerprint(config.guard.budget)) needRestart.push('guard.budget');
+    next.dataDir = config.dataDir;
+    next.guard.budget = config.guard.budget;
+    next.onebot.wsUrl = config.onebot.wsUrl;
+    next.onebot.token = config.onebot.token;
+    let candidate: typeof runtime;
+    try {
+      candidate = buildRuntime(next);
+      await observer.register(candidate.snapshot);
+    } catch {
+      log.warn('[reload] 运行快照准备失败，保留原配置');
+      return '运行快照准备失败，未切换配置';
+    }
+    // 此后到 config = next 之间没有 await，不会有事件看见半套判据。
+    runtime = candidate;
 
     actionDeps.actions = next.actions;
     actionDeps.ownerQqs = next.onebot.ownerQqs;
@@ -235,41 +189,6 @@ async function reloadConfig(reason: string): Promise<string> {
     actionDeps.groupOwners = next.onebot.groupOwners;
     actionDeps.policy = next.guard.policy;
 
-    screener = new Screener({
-      baseUrl: next.screen.baseUrl,
-      model: next.screen.model,
-      enabled: next.screen.enabled,
-      timeoutMs: next.screen.timeoutMs,
-      gatedTimeoutMs: next.screen.gatedTimeoutMs,
-    });
-    judge = new Judge({
-      baseUrl: next.judge.baseUrl,
-      apiKey: next.judge.apiKey,
-      model: next.judge.model,
-      maxTokens: next.judge.maxTokens,
-      timeoutMs: next.judge.timeoutMs,
-      caseIndexDir: resolveCaseIndexDir(next.dataDir),
-    });
-    deps.screener = screener;
-    deps.judge = judge;
-    ocrRunner = new OcrRunner({
-      timeoutMs: next.ocr.timeoutMs,
-      maxImages: next.ocr.maxImages,
-      minBytes: next.ocr.minBytes,
-      dailyCap: next.ocr.dailyCap,
-    });
-    deps.ocr = next.ocr.enabled
-      ? { maxTextLen: next.ocr.maxTextLen, run: (images) => ocrRunner.run(images) }
-      : undefined;
-    deps.forward = next.forward.enabled
-      ? {
-          fetch: (id) => client.getForwardMsg(id),
-          maxNodes: next.forward.maxNodes,
-          maxChars: next.forward.maxChars,
-          maxImages: next.forward.maxImages,
-        }
-      : undefined;
-
     collector = new Collector({ enabled: next.collect.enabled, dir: next.collect.dir });
     inbox = new PrivateInbox({ enabled: next.inbox.enabled, dir: next.inbox.dir });
     operators = Array.from(
@@ -278,12 +197,13 @@ async function reloadConfig(reason: string): Promise<string> {
     guardGroups = new Set(next.onebot.groupIds);
     setLogLevel(next.logLevel);
     config = next;
+    log.info(`[observe] ${runtime.snapshot.rulesVersion.toUpperCase()} 快照 ${runtime.snapshot.snapshotId} · ${observer.status()}`);
 
     log.ok(
       `[reload] ${reason}：配置已生效（词表 ${keywordCount(next.guard)} 词，阈值 redline ${next.guard.thresholds.redline} / remind ${next.guard.thresholds.remind ?? 0.6} / normal ${next.guard.thresholds.normal}，dryRun=${String(next.actions.dryRun)}，守 ${guardGroups.size} 个群）`,
     );
     let text =
-      `热加载成功（${reason}）：\n` +
+      `热加载成功（${reason}）· ${runtime.snapshot.rulesVersion.toUpperCase()} 快照 ${runtime.snapshot.snapshotId}：\n` +
       `词表 ${keywordCount(next.guard)} 词、阈值 redline ${next.guard.thresholds.redline} / remind ${next.guard.thresholds.remind ?? 0.6} / normal ${next.guard.thresholds.normal}\n` +
       `dryRun=${String(next.actions.dryRun)}，动作上限 ${next.actions.actionDailyCap}/天，守 ${guardGroups.size} 个群\n` +
       `粗筛 ${next.screen.enabled ? '开' : '关'}（超时 ${next.screen.timeoutMs}ms）、终审 ${next.judge.model}（超时 ${next.judge.timeoutMs}ms）`;
@@ -372,18 +292,25 @@ function logDecision(rec: ViolationRecord): void {
 async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> {
   const groupId = Number(msg.group_id ?? 0);
   const ctx = pipeCtx(groupId);
-  const res: PipeResult = asReport ? await handleReport(msg, ctx, deps) : await handleMessage(msg, ctx, deps);
-  const rec = res.record;
+  const { deps, snapshot } = runtime;
+  const policy = config.guard.policy;
+  // 在途 V2 使用进入时的判据。发送时还要复查当前权限，不能热加载后把旧材料交给新收件人。
+  const delivery = snapshot.rulesVersion === 'v2' ? { ...actionDeps } : actionDeps;
+  const initialNotify = config.notify;
+  const res: PipeResult = await observePipeline(snapshot.snapshotId, observer.emit,
+    () => asReport ? handleReport(msg, ctx, deps) : handleMessage(msg, ctx, deps));
+  const rec = res.record && stampRecord(res.record, snapshot);
   const decision = res.decision;
   if (decision === null || rec === undefined) return;
   // 先落盘再动手：记录是证据，动作是可失败的外部调用
   await appendViolation(config.dataDir, rec);
   logDecision(rec);
+  if (!guardGroups.has(groupId)) return;
 
   // 举报受理后的拆词（2026-11-02 用户拍板）：云端除了档位还指回「哪句话惹的祸」，
   // 判到 1 档以上就收进 data/learned-keywords.json（只进 hints：强制本地粗筛、不直通云），
   // 写完立刻热加载，下一条同样的消息就命中；私聊回主人一句「收了什么」。
-  if (rec.channel === 'report' && rec.severity >= 1 && typeof rec.span === 'string') {
+  if (snapshot.rulesVersion === 'v1' && rec.channel === 'report' && rec.severity >= 1 && typeof rec.span === 'string') {
     const table = deps.rules.table;
     const taken = [
       ...table.redline,
@@ -426,9 +353,10 @@ async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> 
   // 判 0 档不再算炸群级——旧口径对红线 / R11 不看档位，「游戏语境，非开盒」这种 0 档记录也被报成秒杀。
   // 2026-11-25 的决定不变：报警词命中本身不触发私聊，终审不是炸群级就只记录。
   // 只私聊、不进群；dryRun 时只打日志。
+  if (!guardGroups.has(groupId)) return;
   const alarmHit = decision.hits.some((hit) => hit.kind === 'alarm');
-  const instant = shouldNotify(decision, config.guard.policy);
-  const noticeWhy = instant ? `判定到炸群级（${RULE_TITLES[rec.rule]}）` : undefined;
+  const instant = shouldNotify(decision, policy);
+  const noticeWhy = instant ? `判定到${IMPACT_TITLES[decision.impact]}级（${ruleTitle(rec.rule, rec.rulesVersion)}）` : undefined;
   if (alarmHit && !instant) {
     log.info(
       `[action] 群${groupId} 消息${rec.messageId} 报警词命中但后果级是「${IMPACT_TITLES[decision.impact ?? impactOf(decision)]}」（${rec.rule} ${rec.severity} 档），只记录不通知`,
@@ -446,7 +374,11 @@ async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> 
       `[action] 群${groupId} 消息${rec.messageId} 3 级证据已私聊同一批收件人，跳过通知（${noticeWhy}）`,
     );
   } else if (noticeWhy !== undefined) {
-    const notice = await notifyOwners(actionDeps, {
+    if (snapshot.rulesVersion === 'v2' && initialNotify !== config.notify) {
+      log.warn('[action] 在途复查期间配置已更新，取消旧快照私聊；已保留判定记录');
+      return;
+    }
+    const notice = await notifyOwners(delivery, {
       why: noticeWhy,
       decision,
       target: rec,
@@ -459,7 +391,10 @@ async function runPipeline(msg: MessageEvent, asReport: boolean): Promise<void> 
   }
 
   // reporterId 只留给日志排查：举报通道不再私聊举报人（2026-11-04 用户拍板）
-  const report = await executeAction(actionDeps, decision, rec, groupId, Number(msg.user_id));
+  if (!guardGroups.has(groupId)) return;
+  // V2 只给管理提供线索；不自动公开警告、禁言或重复私聊。
+  if (snapshot.rulesVersion === 'v2') return;
+  const report = await executeAction(delivery, decision, rec, groupId, Number(msg.user_id));
   if (report.failures > 0) {
     log.error(
       `[action] 群${groupId} 消息${rec.messageId} 有 ${report.failures} 条没发出去（不重试，只记日志）` +
@@ -476,11 +411,13 @@ async function answerSelfTest(senderId: number, text: string, groupId: number): 
     startedAt,
     config,
     store,
-    deps,
+    deps: runtime.deps,
+    snapshot: runtime.snapshot,
+    observation: observer.status(),
     rings,
     operators,
     collect: { enabled: collector.enabled, dir: collector.dir, lines: collector.lines },
-    screen: { enabled: config.screen.enabled, degraded: screener.degraded },
+    screen: { enabled: config.screen.enabled, degraded: runtime.screener.degraded },
     selfId: client.selfId,
     online: client.online,
     reload: () => reloadConfig('手动 #test reload'),
@@ -499,6 +436,8 @@ async function answerSelfTest(senderId: number, text: string, groupId: number): 
 async function ingestPrivate(msg: MessageEvent, senderId: number): Promise<void> {
   if (!config.inbox.enabled) return;
   if (!config.onebot.ownerQqs.includes(senderId)) return;
+  const submission = inboxSubmission(msg.message);
+  if (!submission) return;
 
   const nickname = msg.sender?.card || msg.sender?.nickname || String(senderId);
   const text = plainText(msg.message);
@@ -515,23 +454,16 @@ async function ingestPrivate(msg: MessageEvent, senderId: number): Promise<void>
   };
 
   // 合并转发在消息里只有一个 id，内容要单独取；取不到就只留原始段（原文不丢，内容可能过期）
-  for (const seg of segments) {
-    if (seg.type !== 'forward') continue;
-    const idRaw = (seg as { data?: { id?: unknown } }).data?.id;
-    const id = idRaw === undefined ? '' : String(idRaw);
-    if (id === '') continue;
-    const expanded = await client.getForwardMsg(id);
-    if (expanded !== null) {
-      rec.forward = expanded;
-      break;
-    }
+  if (submission.forwardId) {
+    const expanded = await client.getForwardMsg(submission.forwardId);
+    if (expanded !== null) rec.forward = expanded;
   }
 
   const seq = inbox.append(rec);
   log.info(
     `[inbox] 已存主人私聊 1 条（今天第 ${seq} 条，${rec.segTypes.join('+') || 'text'}）`,
   );
-  await replyToOperator(actionDeps, senderId, `已收（今天第 ${seq} 条），存 ${inbox.todayFile()}`);
+  await replyToOperator(actionDeps, senderId, `已收录 · 今日第 ${seq} 条`);
   log.info(`[inbox] 回执 → ${senderId}（今天第 ${seq} 条）`);
 }
 
@@ -623,6 +555,7 @@ async function shutdown(signal: string): Promise<void> {
   } catch (err) {
     log.error('退出前私聊收件队列没排干', err);
   }
+  await observer.flush();
   process.exit(0);
 }
 
@@ -634,7 +567,7 @@ process.on('SIGTERM', () => {
 });
 
 log.info(
-  `守卫机器人启动（M3：抽样送云 + 自检 + 采集，dryRun=${String(config.actions.dryRun)}），连 ${config.onebot.wsUrl}，守 ${guardGroups.size} 个群`,
+  `守卫机器人启动（${RUNNING_VERSION} · PID ${process.pid}，dryRun=${String(config.actions.dryRun)}），连 ${config.onebot.wsUrl}，守 ${guardGroups.size} 个群`,
 );
 const sampleRates = config.judge.sample;
 log.info(
@@ -674,18 +607,21 @@ log.info('配置热加载：已盯住 config.json / .env / data/learned-keywords
 // 日报按本机环境显式启用；每次发送前重查热加载后的授权与开关。
 const digestOwner = Number(process.env.SYU_DIGEST_OWNER);
 const digestDir = process.env.SYU_DIGEST_DIR?.trim();
-const digestTick = process.env.SYU_DIGEST_ENABLED === '1' && digestDir && config.onebot.ownerQqs.includes(digestOwner)
+const digestGroups = digestSubscriptions(process.env.SYU_DIGEST_GROUPS);
+const digestTick = process.env.SYU_DIGEST_ENABLED === '1' && digestDir && digestGroups.size > 0 && config.onebot.ownerQqs.includes(digestOwner)
   ? createDigest({
       dir: digestDir, owner: digestOwner, dataDir: config.dataDir,
       python: process.env.SYU_DIGEST_PYTHON?.trim() || 'python',
-      groups: () => [...guardGroups],
-      allowed: (group, owner) => client.online && guardGroups.has(group) && config.onebot.ownerQqs.includes(owner)
+      groups: () => [...digestGroups],
+      allowed: (group, owner) => digestGroups.has(group) && client.online && guardGroups.has(group) && config.onebot.ownerQqs.includes(owner)
         && config.notify.enabled && !config.actions.dryRun,
       send: (owner, part, payload) => sendDigestPart(client, owner, part, payload),
       warn: message => log.warn(`[digest] ${message}`),
     }) : undefined;
 if (digestTick) {
   setInterval(() => { void digestTick(); }, 30000).unref();
-  log.info('[digest] 昨日群报已配置，09:30 起在线检查，受通知及干跑开关约束');
-} else if (process.env.SYU_DIGEST_ENABLED === '1') log.warn('[digest] 未配置独立目录或未指定有效主人，日报停用');
+  const active = [...digestGroups].filter(g => guardGroups.has(g)).length;
+  log.info(`[digest] 已订阅 ${digestGroups.size} 个群，其中受守 ${active} 个；09:30 起在线检查，受通知及干跑开关约束`);
+  if (active < digestGroups.size) log.warn('[digest] 已忽略不在守卫名单内的订阅群');
+} else if (process.env.SYU_DIGEST_ENABLED === '1') log.warn('[digest] 日报停用，请检查 SYU_DIGEST_GROUPS、独立目录及主人授权');
 client.connect();

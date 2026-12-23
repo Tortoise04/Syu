@@ -31,6 +31,7 @@ import type { StateStore } from '../state.ts';
 import type { SilentSexConfig } from './silentSex.ts';
 import { extremeSexGroups, isSilentSexRule, looksSexual } from './silentSex.ts';
 import { impactOf } from './level.ts';
+import { beginStage, failedOutcome, markBudgetBlocked } from './perf.ts';
 
 /**
  * M2a-D 判定链路：豁免 → 关键词/链接必判 → @举报 → 本地粗筛 → 云终审 → 档位与置信度 → 记录。
@@ -39,13 +40,15 @@ import { impactOf } from './level.ts';
  */
 
 export interface PipelineDeps {
+  rulesVersion?: 'v1' | 'v2';
+  gatedTimeoutMs?: number;
   store: StateStore;
   rules: { table: KeywordTable; linkWhitelist: string[] };
   screener: {
     screen(
       text: string,
       context: string[],
-      opts?: { think?: boolean; timeoutMs?: number },
+      opts?: { think?: boolean; timeoutMs?: number; quote?: string },
     ): Promise<ScreenResult>;
   };
   judge: { judge(input: JudgeInput): Promise<JudgeResult> };
@@ -91,6 +94,7 @@ export interface OcrDep {
   maxTextLen: number;
   run(images: string[]): Promise<{
     texts: string[];
+    sourceIndices?: number[];
     engine: string;
     ms: number;
     degraded: boolean;
@@ -252,19 +256,33 @@ async function runOcrFor(item: ContextItem, deps: PipelineDeps): Promise<{ tried
   if (bare.length > dep.maxTextLen) return { tried: false, failed: false };
 
   let res: Awaited<ReturnType<OcrDep['run']>>;
+  const timing = beginStage('ocr'); // 整批计一次，含取图、缓存和识别
   try {
     res = await dep.run(item.images);
+    if (timing) timing.row.outcome = res.degraded ? failedOutcome(res.detail) : 'ok';
   } catch (err) {
+    if (timing) timing.row.outcome = failedOutcome(err);
     res = { texts: [], engine: 'none', ms: 0, degraded: true, detail: errText(err) };
+  } finally {
+    timing?.end();
   }
   const text = res.texts
-    .map((t) => normalizeOcrText(t))
+    .map((t, i) => {
+      const body = normalizeOcrText(t);
+      const source = res.sourceIndices?.[i] ?? (res.texts.length === item.images.length ? i : undefined);
+      if (body && item.imageSources && source === undefined) return `【来源未明 OCR，不得跨包组合】${body}`;
+      const label = source === undefined ? undefined : item.imageSources?.[source];
+      return body && label && label !== '根消息' ? `【${label} OCR】${body}` : body;
+    })
     .filter((t) => t !== '')
     .join('\n')
     .trim();
   if (text !== '') {
     item.ocrText = text;
     item.text = `${item.text} ${OCR_MARK} ${text}`.trim();
+  }
+  if (deps.rulesVersion === 'v2' && (res.degraded || res.texts.length < item.images.length)) {
+    (item.coverageGaps ??= []).push('OCR覆盖不全');
   }
   return { tried: true, failed: res.degraded && text === '' };
 }
@@ -281,23 +299,34 @@ async function expandForwardFor(
   const ids = item.forwardIds ?? [];
   if (dep === undefined || ids.length === 0) return { tried: false, ok: false, failed: false };
 
+  if (deps.rulesVersion === 'v2') return expandV2(item, dep, ids);
   const parts: string[] = [];
   const images: string[] = [];
   let ok = false;
   for (const id of ids.slice(0, 2)) {
-    let raw: unknown | null = null;
+    const timing = beginStage('forward'); // 一个包一次，含提取与渲染；协议层 null 原因未知
     try {
-      raw = await dep.fetch(id);
-    } catch {
-      raw = null;
+      let raw: unknown;
+      try {
+        raw = await dep.fetch(id);
+      } catch (err) {
+        if (timing) timing.row.outcome = failedOutcome(err);
+        continue;
+      }
+      if (raw === null) continue;
+      const nodes = parseForwardNodes(raw);
+      if (nodes.length === 0) {
+        if (timing) timing.row.outcome = 'invalid';
+        continue;
+      }
+      const rendered = renderForward(nodes, { maxNodes: dep.maxNodes, maxChars: dep.maxChars });
+      ok = true;
+      if (rendered.text !== '') parts.push(rendered.text);
+      for (const img of rendered.images) if (!images.includes(img)) images.push(img);
+      if (timing) timing.row.outcome = 'ok';
+    } finally {
+      timing?.end();
     }
-    if (raw === null) continue;
-    const nodes = parseForwardNodes(raw);
-    if (nodes.length === 0) continue;
-    const rendered = renderForward(nodes, { maxNodes: dep.maxNodes, maxChars: dep.maxChars });
-    ok = true;
-    if (rendered.text !== '') parts.push(rendered.text);
-    for (const img of rendered.images) if (!images.includes(img)) images.push(img);
   }
 
   if (!ok) return { tried: true, ok: false, failed: true };
@@ -306,6 +335,44 @@ async function expandForwardFor(
     if (!item.images.includes(img)) item.images.push(img);
   }
   return { tried: true, ok: true, failed: false };
+}
+
+// 先保留来源再裁剪，不能用另一包或引用的图片补齐本包证据。
+async function expandV2(item: ContextItem, dep: ForwardDep, ids: string[]) {
+  const gaps = item.coverageGaps ??= [];
+  const sources = item.imageSources ??= item.images.map(() => '根消息');
+  let shown = 0, room = dep.maxImages;
+  if (ids.length > 2) gaps.push('转发包超限');
+  for (const [i, id] of ids.slice(0, 2).entries()) {
+    const timing = beginStage('forward');
+    const label = `转发包${i + 1}`;
+    try {
+      const nodes = parseForwardNodes(await dep.fetch(id));
+      if (!nodes.length) { gaps.push(`${label}无法读取`); if (timing) timing.row.outcome = 'invalid'; continue; }
+      if (nodes.some(n => !n.text && !n.images.length)) gaps.push(`${label}节点缺失`);
+      shown++;
+      const rendered = renderForward(nodes.map((node, n) => ({ ...node, nickname:`节点${n + 1}` })), dep);
+      if (rendered.truncated) gaps.push(`${label}截断`);
+      item.text += ` 【${label}开始】${rendered.text}【${label}结束】`;
+      for (const [n, node] of nodes.entries()) {
+        if (node.text.includes('[forward]')) gaps.push(`${label}内嵌转发未展开`);
+        for (const img of node.images) {
+          if (room <= 0 || n >= dep.maxNodes) {
+            if (!gaps.includes(`${label}图片超限`)) gaps.push(`${label}图片超限`);
+            break;
+          }
+          item.images.push(img);
+          sources.push(`${label}节点${n + 1}`);
+          room--;
+        }
+      }
+      if (timing) timing.row.outcome = 'ok';
+    } catch (err) {
+      gaps.push(`${label}读取失败`);
+      if (timing) timing.row.outcome = failedOutcome(err);
+    } finally { timing?.end(); }
+  }
+  return { tried:true, ok:shown > 0, failed:shown < ids.length };
 }
 
 function exempted(ev: MessageEvent, deps: PipelineDeps): boolean {
@@ -461,6 +528,7 @@ function budgetOut(
   sample?: SampleDraw,
   screen?: { rule?: RuleId; score?: number; evidence?: string; reason?: string },
 ): PipeResult {
+  markBudgetBlocked();
   return flatResult({
     ev,
     deps,
@@ -470,7 +538,9 @@ function budgetOut(
     text,
     rule: 'OTHER',
     confidence: 0,
-    reason: '预算耗尽（每日/单群上限已满），本条不送审，只记录',
+    reason: deps.rulesVersion === 'v2'
+      ? '预算耗尽（含直通与红线预留限制），本条不送审，只记录'
+      : '预算耗尽（每日/单群上限已满），本条不送审，只记录',
     degraded: true,
     ...(sample === undefined ? {} : { sample }),
     ...(screen?.rule === undefined ? {} : { hintRule: screen.rule }),
@@ -538,6 +608,9 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
   const now = clockOf(deps);
 
   let judged: JudgeResult;
+  const timing = beginStage('judge'); // 一次逻辑终审，含 Judge 内部可能发生的重试
+  let requested = true;
+  if (timing) timing.row.channel = channel;
   try {
     judged = await deps.judge.judge({
       channel,
@@ -546,7 +619,12 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
       rulesText: deps.rulesText,
       keywordHits: hits,
     });
+    if (timing) {
+      requested = !(judged.degraded && judged.reason === '终审未配置：缺少 API key');
+      timing.row.outcome = judged.degraded ? failedOutcome(judged.reason) : 'ok';
+    }
   } catch (err) {
+    if (timing) timing.row.outcome = failedOutcome(err);
     // 终审客户端承诺不抛；真抛了也只当降级，不能让一条消息带崩进程
     judged = {
       severity: 0,
@@ -555,6 +633,8 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
       rule: 'OTHER',
       degraded: true,
     };
+  } finally {
+    timing?.end(requested);
   }
 
   const meta: RecordMeta = {
@@ -588,7 +668,28 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
       impact: 'none',
       impactSource: 'rule',
     };
-    return { decision, record: recordOf(meta, decision, [], now) };
+    const record = recordOf(meta, decision, [], now);
+    if (deps.rulesVersion === 'v2') record.manualReview = true;
+    return { decision, record };
+  }
+
+  if (deps.rulesVersion === 'v2') {
+    // 后果必须由 J2 明示；不继承 V1 封顶、静默、累计、公开处罚与 R11 兜底。
+    const impact = judged.impact;
+    const invalid = impact === undefined || (impact === 'none') !== (judged.severity === 0);
+    const decision: Decision = {
+      rulesVersion:'v2', channel, rule:invalid ? 'OTHER' : judged.rule,
+      severity:invalid ? 0 : judged.severity, confidence:invalid ? 0 : clamp01(judged.confidence),
+      reason:invalid ? 'V2 后果缺失或矛盾，待核' : judged.reason, hits,
+      action:'none', cooledDown:false, degraded:invalid,
+      impact:invalid ? 'none' : impact, impactSource:invalid ? 'rule' : 'model',
+    };
+    const record = recordOf(meta, decision, invalid ? [] : judged.extraRules ?? [], now);
+    if (invalid || judged.manualReview || (channel === 'link' && decision.severity === 0 && judged.confidence < 0.55) ||
+        (decision.severity > 0 && !notifyPasses(decision, deps.thresholds))) {
+      record.manualReview = true;
+    }
+    return { decision, record };
   }
 
   const rule: RuleId = judged.rule;
@@ -700,23 +801,57 @@ async function runJudge(args: JudgeRunArgs): Promise<PipeResult> {
   return { decision, record: recordOf(meta, decision, judged.extraRules ?? [], now) };
 }
 
-export async function handleMessage(
+function neutralHits(hits: KeywordHit[]): KeywordHit[] {
+  return hits.map(hit => hit.kind === 'redline' ? hit : { ...hit, rule:'OTHER' });
+}
+
+function withVersion(result: PipeResult, deps: PipelineDeps, target: ContextItem): PipeResult {
+  if (deps.rulesVersion === 'v2') {
+    if (result.decision) result.decision.rulesVersion = 'v2';
+    if (result.record) {
+      result.record.rulesVersion = 'v2';
+      if (target.coverageGaps?.length) result.record.coverageGaps = [...new Set(target.coverageGaps)];
+    }
+  }
+  return result;
+}
+
+export async function handleMessage(ev: MessageEvent, ctx: PipeContext, deps: PipelineDeps): Promise<PipeResult> {
+  const extracted = extractFor(ev);
+  // 在第一次异步调用前冻结同群视图；并发到达的后文不得泄漏给当前目标。
+  const prior = deps.rulesVersion === 'v2' ? ctx.ring.snapshot().map(it => ({ ...it })) : undefined;
+  return withVersion(await handleExtracted(ev, ctx, deps, extracted, prior), deps, extracted.item);
+}
+
+async function handleExtracted(
   ev: MessageEvent,
   ctx: PipeContext,
   deps: PipelineDeps,
+  extracted: Extracted,
+  prior?: ContextItem[],
 ): Promise<PipeResult> {
-  const extracted = extractFor(ev);
   // 1) 事件到达即入环，判定只读快照
   ctx.ring.push(extracted.item);
   // 2) 豁免：自己人、主人、管理员，一律不判不记
   if (exempted(ev, deps)) return { decision: null };
   // 2b) 玩笑白名单：整条只剩白名单短语（可带 @/标点/表情）时不判不记、不花预算
-  if (isOnlyExemptPhrase(extracted.item.text, deps.exemptPhrases)) return { decision: null };
+  const textOnly = !prior || (!extracted.item.images.length && !extracted.item.forwardIds?.length);
+  if (textOnly && isOnlyExemptPhrase(extracted.item.text, deps.exemptPhrases)) return { decision: null };
   // 2c) 「艹」类口头语（2026-11-03 用户拍板）：我艹死你 / 来艹我 / 所有人来艹我 都是玩笑互怼，
   // 也就不进当日计数；只有「艹你妈」这类家庭辱骂照判。
-  if (isCasualCaoTalk(extracted.item.text)) return { decision: null };
+  if (textOnly && isCasualCaoTalk(extracted.item.text)) return { decision: null };
 
   // 2d) 合并转发（方案 §25）：先展开内容再 OCR，图里的字、转发里的字都进同一套判定。
+  if (prior) {
+    const item = extracted.item;
+    item.coverageGaps = [];
+    item.imageSources = item.images.map(() => '根消息');
+    if (item.forwardIds?.length && !deps.forward) item.coverageGaps.push('转发未展开');
+    if (extracted.replyId !== undefined) {
+      item.quote = prior.find(q => q.messageId === extracted.replyId)?.text;
+      if (!item.quote) item.coverageGaps.push('引用缺失');
+    }
+  }
   const fwd = await expandForwardFor(extracted.item, deps);
 
   // 2e) 图片 OCR（方案 §24）：纯图 / 图+短文字先认字，认到的文字并入本条 text，
@@ -724,35 +859,46 @@ export async function handleMessage(
   const ocr = await runOcrFor(extracted.item, deps);
 
   const target: ContextItem = { ...extracted.item, isTarget: true };
-  const text = scanTextFor(extracted, ctx.ring);
-  const found = scan(text, deps.rules.table, { linkWhitelist: deps.rules.linkWhitelist });
-  const hits = found.hits;
+  const text = prior ? target.text : scanTextFor(extracted, ctx.ring);
+  if (prior) {
+    if (target.images.length > 2) target.coverageGaps?.push('终审图片超限');
+    if (target.images.length && !target.ocrText) target.coverageGaps?.push('缺图片文字');
+    if (text.length > 1000) target.coverageGaps?.push('粗筛文本截断');
+    if (text.length > 4000) target.coverageGaps?.push('终审文本截断');
+  }
+  // 引用可触发复查，但不能把别人的命中算到目标头上，也不能拼成同包证据。
+  const found = scan(text, deps.rules.table, { linkWhitelist: prior && target.images.length ? [] : deps.rules.linkWhitelist });
+  const quoted = prior && target.quote ? scan(target.quote, deps.rules.table, { linkWhitelist: deps.rules.linkWhitelist }) : undefined;
+  const hits = prior ? neutralHits(found.hits) : found.hits;
   const groupId = groupIdOf(ev);
-  const context = judgeContextFor(ctx.ring, target);
+  const context = prior ? [...prior.slice(-RECENT_N), target] : judgeContextFor(ctx.ring, target);
+  const previous = () => prior
+    ? prior.filter(it => it.messageId !== extracted.replyId && it.text.trim()).slice(-RECENT_N).map(it => it.text)
+    : ctx.ring.recent(RECENT_N).map(it => it.text);
 
   // 3) 关键词/链接必判：多词已在规则层合并，一条消息只调一次 judge
-  if (found.mustJudge) {
-    const channel: Channel = hits.some((h) => h.mustJudge && h.kind !== 'link') ? 'keyword' : 'link';
-    if (!deps.store.takeBudget(groupId)) return budgetOut(ev, deps, channel, target, hits, text);
+  if (found.mustJudge || quoted?.mustJudge) {
+    const channel: Channel = [...hits, ...(quoted?.hits ?? [])].some(h => h.mustJudge && h.kind !== 'link') ? 'keyword' : 'link';
+    if (!deps.store.takeBudget(groupId, prior ? 'core' : undefined)) return budgetOut(ev, deps, channel, target, hits, text);
     return runJudge({ ev, deps, channel, target, context, hits, text });
   }
 
   // 3b) 只有 gated 命中（731/垃圾/见证 这类语境词）：先跑带思考链的本地确认，
   //     确认可疑才送云；确认干净或没确认成，都只落 0 级记录（2026-11-02 分档）
-  if (found.hasGated && !found.mustJudge) {
+  if (found.hasGated || quoted?.hasGated) {
     let gated: ScreenResult;
     try {
       gated = await deps.screener.screen(
         text,
-        ctx.ring.recent(RECENT_N).map((it) => it.text),
-        { think: true },
+        previous(),
+        prior ? { think:false, timeoutMs:deps.gatedTimeoutMs, quote:target.quote } : { think:true },
       );
     } catch (err) {
       gated = { verdict: 'unknown', degraded: true, detail: `本地确认抛出异常：${errText(err)}` };
     }
     if (gated.verdict === 'suspicious') {
       const draw: SampleDraw = { kind: 'gated', sampled: true, roll: 0, rate: 1 };
-      if (!deps.store.takeBudget(groupId))
+      if (!deps.store.takeBudget(groupId, prior ? (gated.rule === 'REDLINE' ? 'core' : 'ordinary') : undefined))
         return budgetOut(ev, deps, 'gated', target, hits, text, draw, {
           rule: gated.rule,
           score: gated.score,
@@ -785,7 +931,7 @@ export async function handleMessage(
 
   // 4) 只有 recordOnly 命中：不送审、不吃预算，仍然落一条 0 级记录
   //    低精度词（hints/softAlarm）不走这里：它们必须继续走本地粗筛（2026-11-01 分档）
-  if (hits.length > 0 && !found.hasHint) {
+  if (!prior && hits.length > 0 && !found.hasHint) {
     return flatResult({
       ev,
       deps,
@@ -809,6 +955,7 @@ export async function handleMessage(
     .replace(/\[at:[^\]]*\]/g, '')
     .trim();
   if (stripped.length === 0) {
+    if (prior) target.coverageGaps?.push('无可判正文');
     const why = fwd.failed
       ? '转发消息展开失败，只记录'
       : fwd.tried && fwd.ok
@@ -837,7 +984,8 @@ export async function handleMessage(
   try {
     screenResult = await deps.screener.screen(
       text,
-      ctx.ring.recent(RECENT_N).map((it) => it.text),
+      previous(),
+      prior ? { quote:target.quote } : undefined,
     );
   } catch (err) {
     screenResult = { verdict: 'unknown', degraded: true, detail: `粗筛抛出异常：${errText(err)}` };
@@ -867,7 +1015,7 @@ export async function handleMessage(
         ...(screenResult.reason === undefined ? {} : { screenReason: screenResult.reason }),
       });
     }
-    if (!deps.store.takeBudget(groupId))
+    if (!deps.store.takeBudget(groupId, prior ? (screenResult.rule === 'REDLINE' ? 'core' : 'ordinary') : undefined))
       return budgetOut(ev, deps, 'screen', target, hits, text, draw, { rule: screenResult.rule, score: screenResult.score, evidence: screenResult.evidence, reason: screenResult.reason });
     return runJudge({ ev, deps, channel: 'screen', target, context, hits, text, sample: draw });
   }
@@ -895,7 +1043,7 @@ export async function handleMessage(
         ...(screenResult.reason === undefined ? {} : { screenReason: screenResult.reason }),
       });
     }
-    if (!deps.store.takeBudget(groupId))
+    if (!deps.store.takeBudget(groupId, prior ? 'ordinary' : undefined))
       return budgetOut(ev, deps, 'screen', target, hits, text, draw, { rule: screenResult.rule, score: screenResult.score, evidence: screenResult.evidence, reason: screenResult.reason });
     return runJudge({ ev, deps, channel: 'screen', target, context, hits, text, sample: draw });
   }
@@ -903,7 +1051,7 @@ export async function handleMessage(
   // 5c) unknown = 没筛成，既不当 clean 放行，也不当成「无违规」的结论：按低概率抽检
   const draw = drawFor('unknown', ev, target, deps);
   if (draw.sampled) {
-    if (!deps.store.takeBudget(groupId))
+    if (!deps.store.takeBudget(groupId, prior ? 'ordinary' : undefined))
       return budgetOut(ev, deps, 'sample', target, hits, text, draw, { rule: screenResult.rule, score: screenResult.score, evidence: screenResult.evidence, reason: screenResult.reason });
     return runJudge({ ev, deps, channel: 'sample', target, context, hits, text, sample: draw });
   }
@@ -954,6 +1102,13 @@ export async function handleReport(
   if (Number(ev.user_id) === selfId) return { decision: null };
 
   const context = collectReportContext(ev, ctx.ring);
+  if (deps.rulesVersion === 'v2' && (extracted.replyId === undefined || extracted.replyId === extracted.item.messageId ||
+    !context.some(it => it.isTarget && it.messageId === extracted.replyId))) {
+    const missing = flatResult({ ev, deps, channel:'report', target:extracted.item, hits:[], text:'', rule:'OTHER',
+      confidence:0, reason:'举报目标无法定位，待核；未判定举报人', degraded:true });
+    if (missing.record) missing.record.manualReview = true;
+    return withVersion(missing, deps, extracted.item);
+  }
   let target = context.find((it) => it.isTarget);
   if (target === undefined) {
     target = { ...extracted.item, isTarget: true };
@@ -964,5 +1119,6 @@ export async function handleReport(
   // 只扫被举报的那条：举报人自己的话（「我来举报广告」）不该算到被举报人头上
   const found = scan(target.text, deps.rules.table, { linkWhitelist: deps.rules.linkWhitelist });
   // 举报通道绝不 takeBudget：预算耗尽时举报仍要能工作
-  return runJudge({ ev, deps, channel: 'report', target, context, hits: found.hits, text: target.text });
+  const hits = deps.rulesVersion === 'v2' ? neutralHits(found.hits) : found.hits;
+  return withVersion(await runJudge({ ev, deps, channel:'report', target, context, hits, text:target.text }), deps, target);
 }

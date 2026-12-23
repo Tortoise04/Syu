@@ -18,6 +18,8 @@ import { fileURLToPath } from 'node:url';
 export interface OcrBatchResult {
   /** 每张图认出来的原始文字（未归一化；调用方用 normalizeOcrText 处理） */
   texts: string[];
+  /** 识别失败或空白项被省略后，仍可追溯每段文字的原图。 */
+  sourceIndices?: number[];
   engine: string;
   ms: number;
   /** true = 有图没认成（超时/取图失败/引擎报错/日上限），调用方要体现出来 */
@@ -193,11 +195,12 @@ export class OcrRunner {
   async run(images: string[]): Promise<OcrBatchResult> {
     const started = Date.now();
     const texts: string[] = [];
+    const sourceIndices: number[] = [];
     const details: string[] = [];
     let degraded = false;
     const picked = images.slice(0, Math.max(1, this.opts.maxImages));
 
-    for (const src of picked) {
+    for (const [index, src] of picked.entries()) {
       let buf: Buffer | null = null;
       try {
         buf = await loadImage(src);
@@ -216,6 +219,7 @@ export class OcrRunner {
       const hash = sha256(buf);
       const cached = this.cache.get(hash);
       if (cached !== undefined) {
+        if (cached.trim()) sourceIndices.push(index);
         texts.push(cached);
         continue;
       }
@@ -227,6 +231,7 @@ export class OcrRunner {
       try {
         const text = await this.recognize(buf);
         this.remember(hash, text);
+        if (text.trim()) sourceIndices.push(index);
         texts.push(text);
       } catch (err) {
         degraded = true;
@@ -236,6 +241,7 @@ export class OcrRunner {
 
     const out: OcrBatchResult = {
       texts: texts.filter((t) => t.trim() !== ''),
+      sourceIndices,
       engine: 'windows-media-ocr',
       ms: Date.now() - started,
       degraded,

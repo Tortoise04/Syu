@@ -10,7 +10,11 @@
  * 预算耗尽时直接回「今日预算已用尽」，不硬送。
  */
 
+import { snapshotText, type RuleSnapshot } from './runtime.ts';
 import { readFile } from 'node:fs/promises';
+import { readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import type { GuardConfig } from '../config.ts';
 import type { MessageEvent } from '../onebot/types.ts';
@@ -27,6 +31,25 @@ import {
   type SampleRates,
 } from './sample.ts';
 
+// 守卫发布号：同一天再次发布时递增末位。进程载入后不再用磁盘文件替换运行版本。
+const RELEASE = 'v2026.12.14.2';
+function startupFingerprint(): string {
+  try {
+    const src = fileURLToPath(new URL('../', import.meta.url));
+    const hash = createHash('sha256');
+    for (const dir of ['', 'guard/', 'onebot/']) {
+      const names = readdirSync(path.join(src, dir)).filter(n => /^[a-z0-9_-]+\.ts$/i.test(n)).sort();
+      for (const name of names) {
+        const file = dir + name;
+        const body = readFileSync(path.join(src, file), 'utf8').replace(/\r\n/g, '\n');
+        hash.update(file + '\0' + body + '\0');
+      }
+    }
+    return hash.digest('hex').slice(0, 12);
+  } catch { return '指纹不可用'; } // 自检不能阻止守卫启动
+}
+export const RUNNING_VERSION = `${RELEASE} · ${startupFingerprint()}`;
+
 export const SELF_TEST_PREFIX = '#test';
 /** 文本入参上限，与方案一致 */
 const INPUT_MAX = 200;
@@ -41,6 +64,8 @@ export interface SelfTestContext {
   senderId: number;
   /** 进程启动时刻（ms），用于算 uptime */
   startedAt: number;
+  snapshot?: RuleSnapshot;
+  observation?: string;
   config: GuardConfig;
   store: StateStore;
   deps: PipelineDeps;
@@ -121,6 +146,7 @@ function usage(): string {
   return [
     '【#test 用法】仅主人/群主可用；私聊回复，群里不回',
     '',
+    '#test version             运行版本、启动时间和进程号',
     '#test / #test status       快照（不调任何模型）',
     '#test rules <文本>         只跑关键词/链接层',
     '#test screen <文本>        只跑本地粗筛（占 GPU）',
@@ -155,7 +181,8 @@ function statusText(ctx: SelfTestContext): string {
 
   const lines = [
     '【群守卫·自检】',
-    `版本：M3 抽样送云 + 原始流落盘`,
+    `版本：${RUNNING_VERSION} · PID ${process.pid}`,
+    ...(ctx.snapshot ? [`群规 ${ctx.snapshot.rulesVersion.toUpperCase()} · 快照 ${ctx.snapshot.snapshotId} · ${ctx.observation ?? '未知'}`] : []),
     `运行：${formatDuration(Date.now() - ctx.startedAt)}（启动于 ${localClock(new Date(ctx.startedAt))}）`,
     `连接：${ctx.online ? '已连上协议端' : '未连上协议端'}（登录 ${ctx.selfId}）`,
     `守卫群：${groups.length} 个${groups.length === 0 ? '' : `（${groups.join('、')}）`}`,
@@ -377,6 +404,10 @@ export async function runSelfTest(ctx: SelfTestContext): Promise<string | null> 
         const lines = await countCollectLines(ctx.collect.dir, new Date());
         return statusText({ ...ctx, collect: { ...ctx.collect, lines } });
       }
+      case 'version':
+      case '版本':
+        return `【群守卫·运行版本】${RUNNING_VERSION}\n启动：${localClock(new Date(ctx.startedAt))} · PID ${process.pid}`
+          + (ctx.snapshot ? '\n' + snapshotText(ctx.snapshot,ctx.observation ?? '未知') : '');
       case 'rules':
         return rulesText(ctx, rest);
       case 'screen':
