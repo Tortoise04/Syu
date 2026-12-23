@@ -3,6 +3,7 @@ import { watch } from 'node:fs';
 import { loadConfig } from './config.ts';
 import { log, setLogLevel } from './log.ts';
 import { OneBotClient } from './onebot/client.ts';
+import { prepareConsoleHandoff } from './console/handoff.ts';
 import { StateStore } from './state.ts';
 import { RingBuffer } from './guard/rules.ts';
 import { prepareRuntime, stampRecord, fingerprint } from './guard/runtime.ts';
@@ -108,6 +109,7 @@ const client = new OneBotClient({
 const buildRuntime = (cfg: typeof config) => prepareRuntime(cfg, RUNNING_VERSION, store, id => client.getForwardMsg(id));
 let runtime = buildRuntime(config);
 await observer.register(runtime.snapshot);
+prepareConsoleHandoff(process.env.SYU_OBSERVE_DIR, config.console.port);
 log.info(`[observe] ${runtime.snapshot.rulesVersion.toUpperCase()} 快照 ${runtime.snapshot.snapshotId} · ${observer.status()}`);
 
 /** 动作链路的依赖：发送出口、状态、开关、接收人名单、发送流水落位；index 不自己发消息 */

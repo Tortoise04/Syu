@@ -160,6 +160,9 @@ export interface Decision {
 
 /** violations.jsonl 一行一条，判 0 级的也写 */
 export interface ViolationRecord {
+  /** 二次确认只记结果，不保存前文或额外模型响应；clear 仅代表本地减审，非终审结论。 */
+  localConfirm?: { policy: string; result: import('./v2-confirm.ts').ConfirmResult; ms: number };
+  reviewShadow?: { wouldJudge: true; sampleRoll: number; sampleRate: number };
   manualReview?: boolean;
   coverageGaps?: string[];
   /** 旧流水无版本按 v1 解读，不能把新快照补写给历史记录。 */

@@ -32,6 +32,7 @@ import type { SilentSexConfig } from './silentSex.ts';
 import { extremeSexGroups, isSilentSexRule, looksSexual } from './silentSex.ts';
 import { impactOf } from './level.ts';
 import { beginStage, failedOutcome, markBudgetBlocked } from './perf.ts';
+import { V2_CONFIRM_POLICY, type ConfirmInput, type ConfirmResult } from './v2-confirm.ts';
 
 /**
  * M2a-D 判定链路：豁免 → 关键词/链接必判 → @举报 → 本地粗筛 → 云终审 → 档位与置信度 → 记录。
@@ -45,6 +46,7 @@ export interface PipelineDeps {
   store: StateStore;
   rules: { table: KeywordTable; linkWhitelist: string[] };
   screener: {
+    confirmV2?(input: ConfirmInput): Promise<ConfirmResult | null>;
     screen(
       text: string,
       context: string[],
@@ -981,10 +983,11 @@ async function handleExtracted(
 
   // 5) 无必判命中 → 本地粗筛；粗筛结论只决定「送云概率」，不决定「记不记」
   let screenResult: ScreenResult;
+  const screenContext = previous();
   try {
     screenResult = await deps.screener.screen(
       text,
-      previous(),
+      screenContext,
       prior ? { quote:target.quote } : undefined,
     );
   } catch (err) {
@@ -1015,9 +1018,36 @@ async function handleExtracted(
         ...(screenResult.reason === undefined ? {} : { screenReason: screenResult.reason }),
       });
     }
-    if (!deps.store.takeBudget(groupId, prior ? (screenResult.rule === 'REDLINE' ? 'core' : 'ordinary') : undefined))
-      return budgetOut(ev, deps, 'screen', target, hits, text, draw, { rule: screenResult.rule, score: screenResult.score, evidence: screenResult.evidence, reason: screenResult.reason });
-    return runJudge({ ev, deps, channel: 'screen', target, context, hits, text, sample: draw });
+    let check: ViolationRecord['localConfirm'];
+    if (prior && deps.screener.confirmV2 && textOnly && extracted.replyId === undefined && !target.quote &&
+        !target.ocrText && !target.coverageGaps?.length && hits.length === 0 &&
+        typeof ev.raw_message === 'string' && ev.raw_message.normalize('NFKC') === text &&
+        (typeof ev.message === 'string' ? ev.message === ev.raw_message :
+          Array.isArray(ev.message) && ev.message.length === 1 && ev.message[0]?.type === 'text' &&
+          ev.message[0]?.data?.text === ev.raw_message)) {
+      const start = performance.now();
+      let result: ConfirmResult | null;
+      try {
+        result = await deps.screener.confirmV2({ text, context:screenContext, screen:screenResult, plainText:true, hitCount:0 });
+      } catch { result = 'error'; }
+      if (result !== null) check = { policy:V2_CONFIRM_POLICY, result, ms:Math.round(performance.now() - start) };
+    }
+    let out: PipeResult;
+    if (check?.result === 'clear') {
+      out = flatResult({ ev, deps, channel:'screen', target, hits, text, rule:'OTHER', confidence:0, degraded:false,
+        reason:'粗筛可疑，二次核对为普通闲聊；仅留影子记录，未终审' });
+      if (out.record) out.record.reviewShadow = { wouldJudge:true, sampleRoll:draw.roll, sampleRate:draw.rate };
+    } else if (!deps.store.takeBudget(groupId, prior ? (screenResult.rule === 'REDLINE' ? 'core' : 'ordinary') : undefined)) {
+      out = budgetOut(ev, deps, 'screen', target, hits, text, draw, { rule: screenResult.rule, score: screenResult.score, evidence: screenResult.evidence, reason: screenResult.reason });
+    } else {
+      out = await runJudge({ ev, deps, channel:'screen', target, context, hits, text, sample:draw });
+    }
+    if (check && out.record) {
+      out.record.localConfirm = check;
+      if (screenResult.rule) out.record.hintRule = screenResult.rule;
+      if (screenResult.evidence) out.record.screenEvidence = screenResult.evidence;
+    }
+    return out;
   }
 
   // 5b) clean：判 0 级也要记（clean 是「粗筛说没问题」，不是「不记录」），但留极小概率送云复核

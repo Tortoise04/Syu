@@ -35,7 +35,7 @@ async function powershell(script: string): Promise<string> {
  * 只查 QQ.exe 与 NapCatWinBootMain.exe，路径在 JS 里按前缀过滤。
  * 绝不按映像名杀：本机还跑着参考工程 Dyu 的 C:\Program Files\Tencent\QQNT\QQ.exe。
  */
-export async function listProcs(): Promise<ProcRow[]> {
+export async function listProcs(strict = false): Promise<ProcRow[]> {
   const script =
     'Get-CimInstance Win32_Process -Filter "Name=' + "'QQ.exe'" + ' OR Name=' + "'NapCatWinBootMain.exe'"
     + ' OR (Name=' + "'cmd.exe'" + ' AND CommandLine LIKE ' + "'%napcat-console.bat%'" + ')'
@@ -44,6 +44,7 @@ export async function listProcs(): Promise<ProcRow[]> {
   try {
     raw = (await powershell(script)).trim();
   } catch {
+    if (strict) throw new Error('进程查询失败');
     return [];
   }
   if (raw === '') return [];
@@ -51,6 +52,7 @@ export async function listProcs(): Promise<ProcRow[]> {
   try {
     parsed = JSON.parse(raw);
   } catch {
+    if (strict) throw new Error('进程查询结果无效');
     return [];
   }
   const rows = Array.isArray(parsed) ? parsed : [parsed];
@@ -94,8 +96,8 @@ function writeLaunchRecord(rec: LaunchRecord | null): void {
  * 锚点有两个：napcatDir 下的 NapCatWinBootMain.exe，以及控制台自己 spawn 出来的 launcher pid（记在 data/console/napcat.json）。
  * 理由：QQ 换成系统安装版后（C:\Program Files\Tencent\QQNT），路径前缀会同时命中 Dyu 的 QQ，按路径杀会打错人。
  */
-export async function findNapcatProcs(cfg: ConsoleConfig): Promise<ProcRow[]> {
-  const rows = await listProcs();
+export async function findNapcatProcs(cfg: ConsoleConfig, strict = false): Promise<ProcRow[]> {
+  const rows = await listProcs(strict);
   const dir = cfg.napcatDir.toLowerCase().replace(/[\\/]+$/, '');
   const own = new Set<number>();
   for (const r of rows) {
@@ -123,13 +125,14 @@ export async function findNapcatProcs(cfg: ConsoleConfig): Promise<ProcRow[]> {
   return rows.filter((r) => own.has(r.pid));
 }
 
-export async function stopNapcat(cfg: ConsoleConfig): Promise<{ stopped: number[] }> {
+export async function stopNapcat(cfg: ConsoleConfig, allow?: (pids: number[]) => boolean): Promise<{ stopped: number[]; cancelled?: boolean }> {
   // 最多扫 3 轮、每轮隔 400ms：QQ 的子进程有可能在被杀的父进程之后才落地，
   // 单次快照会漏掉它们 —— 漏掉的那个就是屏幕上留着不关的窗口。
   const stopped = new Set<number>();
   for (let pass = 0; pass < 3; pass += 1) {
-    const pids = (await findNapcatProcs(cfg)).map((p) => p.pid).filter((pid) => !stopped.has(pid));
+    const pids = (await findNapcatProcs(cfg, !!allow)).map((p) => p.pid).filter((pid) => !stopped.has(pid));
     if (pids.length === 0) break;
+    if (allow && !allow(pids)) return { stopped: [...stopped], cancelled:true };
     await powershell('Stop-Process -Id ' + pids.join(',') + ' -Force -ErrorAction SilentlyContinue');
     for (const pid of pids) stopped.add(pid);
     await new Promise((r) => setTimeout(r, 400));

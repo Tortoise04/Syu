@@ -32,7 +32,7 @@ import {
 } from './sample.ts';
 
 // 守卫发布号：同一天再次发布时递增末位。进程载入后不再用磁盘文件替换运行版本。
-const RELEASE = 'v2026.12.14.2';
+const RELEASE = 'v2026.12.23.1';
 function startupFingerprint(): string {
   try {
     const src = fileURLToPath(new URL('../', import.meta.url));

@@ -676,7 +676,9 @@
       line.textContent = '已登录 ' + (s.login.nickname || '该账号') + '（QQ ' + (s.login.selfId || '—') + '） · 无需扫码';
     } else if (s.napcat.running) {
       line.className = 'ctl-meta warn';
-      line.textContent = '未登录：手机 QQ 扫码后在手机上确认';
+      line.textContent = s.watchdog?.waitingForScan && s.watchdog.armed
+        ? '等待扫码或安全验证 · 已暂停自动重启，登录后自动恢复守护'
+        : '未登录：手机 QQ 扫码后在手机上确认';
     } else {
       line.className = 'ctl-meta warn';
       line.textContent = 'NapCat 未运行：先启动它再扫码';

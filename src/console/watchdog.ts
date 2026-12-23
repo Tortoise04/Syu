@@ -22,6 +22,7 @@ import { findNapcatProcs, probeLogin, qrInfo, startNapcat, stopNapcat } from './
 export type WatchdogEvent = { ts: number; kind: string; message: string };
 
 export interface WatchdogStatus {
+  waitingForScan: boolean;
   /** 是否允许自动重启（用户手动 stop 会置 false） */
   armed: boolean;
   /** 当前是否正在重启流程里 */
@@ -64,6 +65,7 @@ export interface WatchdogHandle {
 }
 
 type Persisted = {
+  scanAt?: number;
   armed: boolean;
   everSawRunning: boolean;
   lastOnlineAt: number;
@@ -181,6 +183,7 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
     try {
       const raw = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
       return {
+        scanAt: Number(raw.scanAt) || 0,
         armed: raw.armed !== false,
         everSawRunning: raw.everSawRunning === true,
         lastOnlineAt: Number(raw.lastOnlineAt) || 0,
@@ -201,6 +204,30 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
   let timer: NodeJS.Timeout | undefined;
   let stopped = false;
   let lastCheckAt = 0;
+  let checking = false;
+
+  // 扫码、手机确认和风险验证可能跨过二维码的有效期。只要当前登录进程
+  // 仍在，就保持等待；在线或确认进程退出才解除。仅检查元数据，不读码。
+  function protectScan(): boolean {
+    if (persisted.scanAt) return true;
+    const qr = qrInfo(opts.cfg);
+    if (!qr.exists || qr.size <= 0 || qr.mtime <= persisted.lastOnlineAt ||
+        qr.mtime > Date.now() + 2000 || qr.ageSec > 900) return false;
+    persisted.scanAt = qr.mtime;
+    consecutiveOffline = 0;
+    record('scan-wait', '等待手机扫码或安全验证，暂停自动重启');
+    return true;
+  }
+
+  function markOnline(): void {
+    const changed = !wasOnline || !!persisted.scanAt;
+    persisted.scanAt = 0;
+    persisted.lastOnlineAt = Date.now();
+    consecutiveOffline = 0;
+    graceUntil = 0;
+    wasOnline = true;
+    if (changed) record('online', '登录在线，已恢复守护');
+  }
 
   function save(): void {
     try {
@@ -227,6 +254,7 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
 
   function status(): WatchdogStatus {
     return {
+      waitingForScan: !!persisted.scanAt,
       armed: persisted.armed,
       restarting,
       intervalMs,
@@ -260,23 +288,32 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
     return qr.path;
   }
 
-  async function restart(reason: string): Promise<void> {
+  async function restart(reason: string, expected: number[]): Promise<void> {
     restarting = true;
-    const now = Date.now();
-    persisted.lastRestartAt = now;
-    persisted.restarts.push(now);
-    record('restart', reason);
-    log.warn('[watchdog] 判定需要重启：' + reason + '（本小时第 ' + restartsInLastHour() + ' 次）');
-    await alertAll('【Syu】NapCat 掉线，看门狗正在重启。\n原因：' + reason + '\n重启后会在 60 秒内自动快速登录；若收到二维码说明票据失效，需要扫码。');
-
     try {
-      const stopped = await stopNapcat(opts.cfg);
-      log.info('[watchdog] 已停 NapCat 进程：' + (stopped.stopped.join(',') || '（本来就不在）'));
+      await alertAll('【Syu】NapCat 掉线，准备恢复。\n原因：' + reason);
+      if (stopped || !persisted.armed) return;
+      if (expected.length && (await probeLogin(opts.wsUrl, opts.token, 10_000)).online) {
+        markOnline();
+        return;
+      }
+      const canStop = (pids: number[]) => !stopped && persisted.armed &&
+        pids.every(pid => expected.includes(pid)) && (!pids.length || !protectScan());
+      // 进程已退出时不执行杀进程。对迟到的出码、手动重启与停守护重新检查。
+      if (expected.length) {
+        const result = await stopNapcat(opts.cfg, canStop);
+        if (result.cancelled || !result.stopped.length) return;
+      }
+      if (stopped || !persisted.armed) return;
+      persisted.lastRestartAt = Date.now();
+      persisted.restarts.push(persisted.lastRestartAt);
+      record('restart', reason);
       for (let i = 0; i < 30; i += 1) {
         if ((await findNapcatProcs(opts.cfg)).length === 0) break;
         await sleep(200);
       }
 
+      if (stopped || !persisted.armed) return;
       const started = await startNapcat(opts.cfg, quickAccount ?? undefined);
       if (!started.started) {
         log.warn('[watchdog] 重启没起来：' + (started.reason ?? '未知原因'));
@@ -294,14 +331,10 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
       let lastError = '';
       while (Date.now() < deadline) {
         await sleep(3000);
+        if (stopped || !persisted.armed) return;
         const probe = await probeLogin(opts.wsUrl, opts.token, 10_000);
         if (probe.online) {
-          consecutiveOffline = 0;
-          wasOnline = true;
-          persisted.lastOnlineAt = Date.now();
-          graceUntil = 0;
-          log.ok('[watchdog] 已自动回线 selfId=' + String(probe.selfId) + ' 昵称=' + (probe.nickname ?? '?'));
-          record('online', 'selfId=' + String(probe.selfId));
+          markOnline();
           await alertAll('【Syu】已自动回线（快速登录成功），无需扫码。');
           return;
         }
@@ -309,6 +342,8 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
       }
 
       const qr = freshQrPath();
+      if (stopped || !persisted.armed) return;
+      protectScan();
       log.warn('[watchdog] 重启后 ' + Math.round(recoveryMs / 1000) + ' 秒仍未上线：' + lastError);
       record('recovery-timeout', lastError);
       await alertAll(
@@ -329,18 +364,15 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
     }
   }
 
-  async function tick(): Promise<void> {
-    if (stopped || restarting) return;
+  async function check(): Promise<void> {
     lastCheckAt = Date.now();
-    const procs = await findNapcatProcs(opts.cfg).catch(() => []);
+    const procs = await findNapcatProcs(opts.cfg, true);
     const napcatRunning = procs.length > 0;
     if (napcatRunning) persisted.everSawRunning = true;
 
     // 探活超时放宽到 10 秒：控制台接口整读大文件会占住事件循环，
     // 3 秒太短会把「自家接口忙」误判成「NapCat 离线」（2026-12-06 误杀事件）。
-    const probe = napcatRunning
-      ? await probeLogin(opts.wsUrl, opts.token, 10_000)
-      : { online: false as const, error: 'NapCat 进程不在' };
+    const probe = await probeLogin(opts.wsUrl, opts.token, 10_000);
 
     // 事件循环繁忙保护：探活失败时测一下循环延迟，明显被饿住就不计入离线。
     // 代价是真掉线的识别会慢几十秒，换来的是不再误杀一个其实在线的 NapCat。
@@ -356,18 +388,19 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
       }
     }
 
+    if (stopped) return;
     if (probe.online) {
-      if (!wasOnline) {
-        log.ok('[watchdog] 登录在线 selfId=' + String(probe.selfId) + '（昵称 ' + (probe.nickname ?? '?') + '）');
-        record('online', 'selfId=' + String(probe.selfId));
-      }
-      wasOnline = true;
-      consecutiveOffline = 0;
-      persisted.lastOnlineAt = Date.now();
+      markOnline();
       return;
     }
 
     wasOnline = false;
+    if (napcatRunning && protectScan()) return;
+    if (!napcatRunning && persisted.scanAt) {
+      persisted.scanAt = 0;
+      graceUntil = 0;
+      record('scan-exit', '扫码进程已退出');
+    }
     consecutiveOffline += 1;
 
     if (!persisted.armed) {
@@ -394,7 +427,15 @@ export function startWatchdog(opts: WatchdogOptions): WatchdogHandle {
     const human = napcatRunning
       ? '登录离线 ' + consecutiveOffline + ' 个周期（约 ' + Math.round((consecutiveOffline * intervalMs) / 1000) + ' 秒）：' + (probe.error ?? '')
       : 'NapCat 进程不在了（之前跑过）';
-    await restart(human);
+    await restart(human, procs.map(p => p.pid));
+  }
+
+  async function tick(): Promise<void> {
+    if (stopped || restarting || checking) return;
+    checking = true;
+    try { await check(); }
+    catch { log.warn('[watchdog] 本次探测未完成，不重启'); }
+    finally { checking = false; }
   }
 
   log.info('[watchdog] 已启用：每 ' + Math.round(intervalMs / 1000) + ' 秒探活 ' + opts.wsUrl

@@ -5,6 +5,7 @@ import { localIso } from './sent.ts';
 import { DEFAULT_SAMPLE_RATES } from './sample.ts';
 import { loadV2Assets, v2Keywords } from './v2-policy.ts';
 import { parseV2Screen, parseV2Judge, V2_RULES } from './v2-parser.ts';
+import { CONFIRM_TIMEOUT_MS, V2_CONFIRM_POLICY } from './v2-confirm.ts';
 import { Screener, SYSTEM_PROMPT } from './screen.ts';
 import { Judge, buildSystemPrompt } from './judge.ts';
 import { OcrRunner } from './ocr.ts';
@@ -33,7 +34,8 @@ export function makeSnapshot(cfg: GuardConfig, code: string, caseId: string, now
   // 不序列化完整配置：群组/账户映射、路径、端点与凭据绝不进入指纹或快照。
   const policy = {
     thresholds, caps: assets ? {} : guard.caps, notify: guard.policy, sample, notifyEnabled: cfg.notify.enabled,
-    ...(assets ? { coreReserve:'1/15', automaticActions:false } : {}),
+    ...(assets ? { coreReserve:'1/15', automaticActions:false,
+      localConfirm:{ policy:V2_CONFIRM_POLICY, timeoutMs:CONFIRM_TIMEOUT_MS, concurrency:1 } } : {}),
     actions: cfg.actions, daily: guard.budget.daily, perGroup: guard.budget.perGroup,
     overrides: Object.values(guard.budget.groupDaily).sort((a,b) => a-b),
   };

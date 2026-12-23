@@ -173,6 +173,13 @@ function clamp01(value: number): number {
   return value;
 }
 
+import { buildV2ConfirmRequest, CONFIRM_TIMEOUT_MS, parseV2Confirmation } from './v2-confirm.ts';
+import type { ConfirmInput, ConfirmResult } from './v2-confirm.ts';
+
+// 跨热加载共享槽位；不排队，新到的主筛可以抢占二次确认。
+let activeScreens = 0;
+let confirming: AbortController | undefined;
+
 export class Screener {
   #baseUrl: string;
   #model: string;
@@ -207,6 +214,25 @@ export class Screener {
     return this.#degraded;
   }
 
+  async confirmV2(input: ConfirmInput): Promise<ConfirmResult | null> {
+    const request = buildV2ConfirmRequest(input, this.#model);
+    if (!request || !this.#enabled || !this.#parseScreen) return null;
+    if (activeScreens || confirming || this.#degraded) return 'busy';
+    const slot = confirming = new AbortController();
+    const signal = AbortSignal.any([slot.signal, AbortSignal.timeout(Math.min(this.#timeoutMs, CONFIRM_TIMEOUT_MS))]);
+    try {
+      const res = await fetch(`${this.#baseUrl}/api/chat`, {
+        method:'POST', headers:{ 'content-type':'application/json' }, body:JSON.stringify(request), signal,
+      });
+      if (!res.ok) return 'error';
+      const body: unknown = await res.json();
+      if (signal.aborted) return slot.signal.aborted ? 'busy' : 'timeout';
+      return parseV2Confirmation(body, input.text);
+    } catch {
+      return slot.signal.aborted ? 'busy' : signal.aborted ? 'timeout' : 'error';
+    } finally { confirming = undefined; }
+  }
+
   /** 探活：/api/tags 通了就算本地模型已恢复，内部清零 degraded */
   async probe(): Promise<boolean> {
     try {
@@ -233,6 +259,18 @@ export class Screener {
    * opts.think = true 时打开 qwen3 思考链（gated 词用的「本地确认」），实测慢 2–4 倍，必须配 20–30s 超时。
    */
   async screen(
+    text: string,
+    context: string[],
+    opts?: { think?: boolean; timeoutMs?: number; quote?: string },
+  ): Promise<ScreenResult> {
+    activeScreens++;
+    try {
+      confirming?.abort();
+      return await this.#primary(text, context, opts);
+    } finally { activeScreens--; }
+  }
+
+  async #primary(
     text: string,
     context: string[],
     opts?: { think?: boolean; timeoutMs?: number; quote?: string },
